@@ -13,7 +13,10 @@ src/robot_slam/scripts/paraformer-zh/model.pt
 *.onnx
 *.bag
 *.mp4
-*.wav
+
+# ---------- 根目录测试音频（保留 src 下的提示音资源） ----------
+/test.wav
+/tts_sample.wav
 
 # ---------- 密钥文件（只提交 *.example.py） ----------
 src/abot_vlm/scripts/API_KEY.py
