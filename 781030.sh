@@ -1,0 +1,12 @@
+### 全自动比赛流程（当前启用）：
+### 逆时针+90度 -> 识别 -> 播报 -> 三个点位打靶 -> 终点播报 ###
+gnome-terminal --window -e 'bash -c "roscore; exec bash"' \
+--tab -e 'bash -c "sleep 4;  source ~/781030/devel/setup.bash; roslaunch abot_bringup robot_with_imu.launch; exec bash"' \
+--tab -e 'bash -c "sleep 10; source ~/781030/devel/setup.bash; roslaunch robot_slam navigation.launch; exec bash"' \
+--tab -e 'bash -c "sleep 13; source ~/781030/devel/setup.bash; roslaunch track_tag usb_cam_with_calibration.launch; exec bash"' \
+--tab -e 'bash -c "sleep 16; source ~/781030/devel/setup.bash; roslaunch track_tag ar_track_camera.launch; exec bash"' \
+--tab -e 'bash -c "sleep 19; source ~/781030/devel/setup.bash; roslaunch find_object_2d find_object_2d.launch; exec bash"' \
+--tab -e 'bash -c "sleep 22; source ~/781030/devel/setup.bash; rosrun robot_voice tts_subscribe; exec bash"' \
+--tab -e 'bash -c "sleep 24; source ~/781030/devel/setup.bash; roslaunch robot_slam multi_goal.launch; exec bash"'
+
+

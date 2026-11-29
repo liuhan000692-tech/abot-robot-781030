@@ -1,0 +1,3 @@
+<launch>
+  <node name="tts_subscribe_node" pkg="robot_voice" type="tts_subscribe" output="screen"/>
+</launch>

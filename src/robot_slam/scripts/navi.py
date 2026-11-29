@@ -1,0 +1,1364 @@
+#!/usr/bin/env python2
+# -*- coding: utf-8 -*-
+# 本文件由 navi.pyc 反编译恢复（2026-10-30），逻辑与字节码逐函数比对一致；
+# 行注释在反编译中丢失，docstring 完整保留。
+# Decompiled from: Python 3.9.20 uncompyle6 3.9.3, Embedded file name: navi.py
+# Compiled at: 2026-10-30 16:07:35
+import rospy, math, actionlib, serial, time, sys
+from std_msgs.msg import String
+serialPort = '/dev/shoot'
+baudRate = 9600
+# 炮机构指令帧（8 字节定长，末字节为校验和）：0x12=开炮，0x11=上膛/复位
+FIRE_CMD_SHOOT = '\x55\x01\x12\x00\x00\x00\x01\x69'
+FIRE_CMD_RELOAD = '\x55\x01\x11\x00\x00\x00\x01\x68'
+try:
+    ser = serial.Serial(port=serialPort, baudrate=baudRate, parity='N', bytesize=8, stopbits=1)
+except (serial.SerialException, OSError) as exc:
+    _msg = '[炮串口] 打开 %s 失败（%d 8N1）：%s；请确认设备存在、当前用户在 dialout 组、且没有其它节点占用（ls -l %s）' % (
+     serialPort, baudRate, exc, serialPort)
+    rospy.logerr(_msg)
+    sys.stderr.write(_msg + '\n')
+    sys.exit(2)
+from actionlib_msgs.msg import *
+from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
+from nav_msgs.msg import Path, Odometry
+from geometry_msgs.msg import PoseWithCovarianceStamped
+from tf_conversions import transformations
+from math import pi
+from std_msgs.msg import String
+from std_msgs.msg import String, Int32
+from ar_track_alvar_msgs.msg import AlvarMarkers
+from ar_track_alvar_msgs.msg import AlvarMarker
+from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Point
+import sys
+reload(sys)
+sys.setdefaultencoding('utf-8')
+import os, json, threading, subprocess
+try:
+    from circular_aim import CircularAimEstimator
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from circular_aim import CircularAimEstimator
+
+id = 255
+flog0 = 255
+flog1 = 255
+flog2 = 255
+flog3 = 255
+flog4 = 255
+count = 0
+time = 0
+sound_control = 0
+move_flog = 0
+Yaw_th = 0.2
+Min_y = -0.4
+Max_y = -0.02
+Yaw_th1 = 0.03
+ar_flog = 255
+case = 255
+case1 = 255
+case2 = 255
+case3 = 255
+target_id1 = 255
+target_id2 = 255
+TIMEOUT = 20.0
+start_case0 = 0.0
+start_case1 = 0.0
+start_case2 = 0.0
+VISION_ONLY = True
+VLM_TOPIC = '/usb_cam/image_raw'
+VLM_TIMEOUT = 20.0
+VLM_PYTHON = os.environ.get('VLM_PYTHON', 'python3')
+VLM_MODEL = os.environ.get('ARK_MODEL', '')
+VLM_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'abot_vlm', 'scripts', 'identify_service.py')
+VLM_RESULT_FILE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'abot_vlm', 'temp', 'identify_result.json'))
+NAV_ONLY = False
+AUTO_FLOW = True
+STARTUP_ROTATE_BEFORE_VISION = True
+STARTUP_ROTATE_ANGLE = 90.0
+STARTUP_ROTATE_MAX_SPEED = 0.5
+STARTUP_ROTATE_MIN_SPEED = 0.05
+STARTUP_ROTATE_TOL_DEG = 1.5
+STARTUP_ROTATE_TIMEOUT = 12.0
+STARTUP_ROTATE_RETRIES = 2
+STARTUP_SETTLE_TIME = 1.0
+STARTUP_STABLE_WINDOW = 0.4
+STARTUP_STABLE_DELTA_DEG = 0.5
+# 启动行为（识别前）：先向前直线行走 40 cm，到位后再旋转自身角度、再开始图片识别。
+# 前进用 /odom 位移闭环（复用 move_by_odom），不改变启动阶段状态机与后续流程。
+STARTUP_MOVE_DIST_M = 0.40   # 启动向前直线行走距离（米）
+STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前）
+STARTUP_PHASE_BOOT = 'BOOT'
+STARTUP_PHASE_ROTATING = 'ROTATING'
+STARTUP_PHASE_ROTATED = 'ROTATED'
+STARTUP_PHASE_RECOGNIZING = 'RECOGNIZING'
+STARTUP_PHASE_DONE = 'DONE'
+FIND_AIM_CENTER_PX = 315.0
+FIND_DEADBAND_PX = 8.0
+FIND_FIRE_TOL_PX = 8.0
+AR_DX_SIGN = 1.0
+AR1_FIRE_TOL_M = 0.025
+AR2_FIRE_TOL_M = 0.04
+AR1_AIM_OFFSET_M = -0.035
+AR1_FIRE_DELAY_SEC = 0.5
+AR1_RELOAD_DELAY_SEC = 0.5
+AR1_TRANSITION_DELAY_SEC = 2.0
+AR1_POST_NAV_DELAY_SEC = 1.0
+AIM_ORBIT_WINDOW = 18.0
+AIM_ORBIT_MIN_SAMPLES = 6
+AIM_ORBIT_MIN_RADIUS = 0.03
+AIM_ORBIT_MAX_RADIUS = 0.6
+AIM_ORBIT_MIN_COVERAGE = 0.8
+AIM_ORBIT_MAX_WAIT = 20.0
+AIM_ORBIT_EARLY_CORRECT_M = 0.05
+AIM_ORBIT_STATIC_MAX_RADIUS = 0.015
+AIM_FINE_TUNE_MIN_WZ = 0.2
+AIM_PULSE_MAX_DEG = 1.0
+AIM_PULSE_MAX_TIME = 0.3
+AIM_PX_PER_RAD = 610.0
+FIND_TARGET_DIST_M = 2.6
+# 固定靶左修量（厘米）：当前 0，弹道补偿统一由 FIND_AIM_CENTER_PX 承担。
+# 标定规则：弹着点偏左则减小 FIND_AIM_CENTER_PX，偏右则增大；
+# 2.6 m 处每 1 cm ≈ 2.35 px（AIM_PX_PER_RAD / FIND_TARGET_DIST_M）。
+FIND_RIGHT_BIAS_CM = -1.0
+FIND_AIM_OFFSET_PX = FIND_RIGHT_BIAS_CM / 100.0 / FIND_TARGET_DIST_M * AIM_PX_PER_RAD
+FIND_STEP_MAX_DEG = 1.0
+FIND_TURN_RATE_HZ = 40.0
+AIM_CONFIRM_FRAMES = 2
+AIM_ROTATE_SPEED = 0.4
+AIM_ROTATE_MAX_DEG = 10.0
+AIM_ROTATE_MAX_TIME = 0.4
+AIM_TURN_MIN_WZ = 0.4
+AIM_TURN_TOL_DEG = 0.7
+AIM_TURN_TIMEOUT = 2.0
+AIM_TURN_START_GRACE = 0.8
+AIM_TURN_STALL_TIME = 0.5
+AR_AIM_TURN_RATE_HZ = 40.0
+AR_AIM_TURN_TOL_DEG = 0.4
+AIM_FINE_TUNE_MAX_STALL = 6
+AIM_FINE_TUNE_PROGRESS_M = 0.002
+AR2_CONFIRM_FRAMES = 1
+AR2_LEAD_ENABLE = True
+AR2_STOP_DELAY_SEC = 0.25
+AR2_FIRE_DELAY_SEC = 0.3
+AR2_RELOAD_DELAY_SEC = 0.8
+AR2_FLIGHT_TIME = 0.1
+AR2_LEAD_TOTAL_SEC = AR2_STOP_DELAY_SEC + AR2_FIRE_DELAY_SEC + AR2_FLIGHT_TIME
+AR2_LEAD_MAX_M = 0.15
+AR2_VX_WINDOW_SEC = 2.5
+AR2_VX_HOLD_SEC = 1.5
+AR2_VX_MAX = 0.8
+AR2_VX_MIN_SAMPLES = 2
+AR2_AIM_OFFSET_M = -0.035
+END_MOVE_VX = -0.22
+END_MOVE_VY = -0.15
+END_MOVE_DIST_M = 0.479
+END_MOVE_TOL_M = 0.02
+END_MOVE_MIN_SPEED = 0.1
+END_MOVE_SLOW_GAIN = 1.5
+END_MOVE_TIMEOUT = 8.0
+END_MOVE_START_GRACE = 0.8
+END_MOVE_STALL_TIME = 0.8
+END_ODOM_DIST_SCALE = 1.0
+STAGE_TARGET1_ALIGN = 'target1_align'
+STAGE_TARGET2_ALIGN = 'target2_align'
+STAGE_TARGET3_ALIGN = 'target3_align'
+AIM_LOG_PERIOD = 0.5
+_aim_log_time = {}
+_aim_last_decision = {}
+
+def _aim_field(name, value):
+    """统一字段格式：浮点 %+.3f，整数 %+d，其余按字符串，保证可解析"""
+    if isinstance(value, bool):
+        return '%s=%s' % (name, value)
+    if isinstance(value, float):
+        return '%s=%+.3f' % (name, value)
+    if isinstance(value, int):
+        return '%s=%+d' % (name, value)
+    return '%s=%s' % (name, value)
+
+
+def _aim_emit(tag, stage, decision, fields):
+    parts = [
+     'stage=%s' % stage, 'decision=%s' % decision]
+    parts.extend(_aim_field(name, value) for name, value in fields)
+    rospy.loginfo('[AIM%s] %s' % (tag, (' ').join(parts)))
+    return
+
+
+def aim_report(stage, log_key, decision, fields):
+    """限频遥测：同一 log_key 每 AIM_LOG_PERIOD 秒最多一条。
+    决策发生变化（ROTATE -> SHOOT/WAIT_DIST 等）时无视限频立即输出，
+    保证关键决策不因限频被吞掉；字段仅在真正输出时才格式化，避免高频回调的字符串开销。
+    """
+    changed = _aim_last_decision.get(stage) != decision
+    if changed:
+        _aim_last_decision[stage] = decision
+        _aim_log_time[log_key] = rospy.get_time()
+        _aim_emit('-EVENT', stage, decision, fields)
+        return True
+    else:
+        now = rospy.get_time()
+        last = _aim_log_time.get(log_key)
+        if last is not None and now - last < AIM_LOG_PERIOD:
+            return False
+        _aim_log_time[log_key] = now
+        _aim_emit('', stage, decision, fields)
+        return True
+
+
+def aim_event(stage, decision, fields):
+    """关键事件（开炮 / 进入下一靶）：不计限频，必定输出"""
+    _aim_last_decision[stage] = decision
+    _aim_emit('-EVENT', stage, decision, fields)
+    return
+
+
+def aim_next(stage, note, marker_ids=None):
+    """阶段结束/切换靶位：固定字段 note，可选 detected_ids"""
+    fields = [
+     (
+      'note', note)]
+    if marker_ids is not None:
+        fields.append(('detected_ids', str(marker_ids)))
+    aim_event(stage, 'NEXT', tuple(fields))
+    return
+
+
+def run_vision_only():
+    """启动即识别一次：用 python3 子进程调用视觉大模型脚本，并把它的输出原样转印到当前终端。
+    主程序是 Python2，大模型 SDK 跑在 Python3，所以隔一层子进程，避免版本冲突。
+    子进程结束即代表识别流程完成、大模型调用停止。
+    """
+    script = os.path.abspath(VLM_SCRIPT)
+    print '=' * 62
+    print '[视觉识别] 先识别题卡，随后回到原有比赛流程'
+    print '  识别脚本: %s' % script
+    print '  图像话题: %s' % VLM_TOPIC
+    print '  解释器  : %s' % VLM_PYTHON
+    print '=' * 62
+    if not os.path.isfile(script):
+        print '[错误] 找不到识别脚本: %s' % script
+        print '       把 PC 上的 6YSZGA/src/abot_vlm/scripts/identify_service.py'
+        print '       拷贝到机器人同一路径，并确认同目录下有 API_KEY.py'
+        return 2
+    try:
+        if os.path.isfile(VLM_RESULT_FILE):
+            os.remove(VLM_RESULT_FILE)
+    except OSError as exc:
+        print '[警告] 删除旧识别结果失败：%s' % exc
+
+    cmd = [VLM_PYTHON, script, '--once', '--topic', VLM_TOPIC, '--timeout', str(VLM_TIMEOUT)]
+    if VLM_MODEL:
+        cmd.extend(['--model', VLM_MODEL])
+    if AUTO_FLOW:
+        cmd.append('_voice_enable:=false')
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        print '[错误] 无法启动 %s: %s' % (VLM_PYTHON, exc)
+        return 3
+
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+    return proc.wait()
+
+
+def show_vision_numbers():
+    """把识别出的两个新编号打印出来（界面显示），并返回结果 dict 供流程使用"""
+    try:
+        with open(VLM_RESULT_FILE, 'r') as fp:
+            data = json.load(fp)
+    except (IOError, OSError, ValueError) as exc:
+        print '[警告] 未读到识别结果（%s），靶位编号将无法确定' % exc
+        return
+
+    print '[识别结果] 旋转靶编号（算术结果）：%s' % data.get('answer')
+    print '[识别结果] 移动靶编号（水果编号）：%s（%s）' % (data.get('code'), data.get('fruit') or '')
+    return data
+
+
+class navigation_demo():
+
+    def __init__(self):
+        self.find_cb_executed = False
+        self._aim_hits = 0
+        # 炮串口指令累计成功/失败计数，供日志定位“指令是否真的写出”
+        self._ser_ok = 0
+        self._ser_err = 0
+        self._shoot_timer = None
+        self._shoot_fields = ()
+        self._fine_tune_stall = 0
+        self._fine_tune_last_err = None
+        self.aim_enabled = True
+        self.orbit_t2 = CircularAimEstimator(window=AIM_ORBIT_WINDOW, min_samples=AIM_ORBIT_MIN_SAMPLES, min_radius=AIM_ORBIT_MIN_RADIUS, max_radius=AIM_ORBIT_MAX_RADIUS, min_coverage=AIM_ORBIT_MIN_COVERAGE, max_wait=AIM_ORBIT_MAX_WAIT)
+        self._t2_vx = 0.0
+        self._t2_vx_n = 0
+        self._t2_vx_t = None
+        self._t2_samples = []
+        self.startup_phase = STARTUP_PHASE_BOOT
+        self.rotate_angle_done = None
+        self.odom_yaw = None
+        self.odom_yaw_start = None
+        self.odom_x = None
+        self.odom_y = None
+        self.odom_sub = rospy.Subscriber('/odom', Odometry, self._odom_cb)
+        rospy.set_param('/startup_phase', self.startup_phase)
+        self.set_pose_pub = rospy.Publisher('/initialpose', PoseWithCovarianceStamped, queue_size=5)
+        self.arrive_pub = rospy.Publisher('/voiceWords', String, queue_size=10)
+        self.target_id1_pub = rospy.Publisher('target_id1_topic', Int32, queue_size=10, latch=True)
+        self.target_id2_pub = rospy.Publisher('target_id2_topic', Int32, queue_size=10, latch=True)
+        if not NAV_ONLY:
+            self.find_sub = rospy.Subscriber('/object_position', Point, self.find_cb, queue_size=1)
+            self.ar_sub = rospy.Subscriber('/ar_pose_marker', AlvarMarkers, self.ar_cb, queue_size=1)
+            self.target_id1_sub = rospy.Subscriber('target_id1_topic', Int32, self.target_id1_callback)
+            self.target_id2_sub = rospy.Subscriber('target_id2_topic', Int32, self.target_id2_callback)
+        else:
+            rospy.loginfo('[仅导航模式] 已屏蔽打靶相关订阅：/object_position、/ar_pose_marker、target_id1_topic、target_id2_topic')
+        self.move_base = actionlib.SimpleActionClient('move_base', MoveBaseAction)
+        self.move_base.wait_for_server(rospy.Duration(60))
+        self.pub = rospy.Publisher('/cmd_vel', Twist, queue_size=1000)
+        self.amcl_ready = False
+        self.amcl_sub = rospy.Subscriber('/amcl_pose', PoseWithCovarianceStamped, self._amcl_cb)
+        self.tts_done_event = threading.Event()
+        self.tts_last_text = ''
+        if not NAV_ONLY:
+            self.tts_sub = rospy.Subscriber('/tts_done', String, self._tts_done_cb)
+        return
+
+    @staticmethod
+    def _normalize_angle(angle):
+        """把角度归一化到 [-pi, pi]，用于跨 ±180 度的航向差计算"""
+        while angle > pi:
+            angle -= 2.0 * pi
+
+        while angle < -pi:
+            angle += 2.0 * pi
+
+        return angle
+
+    def _odom_cb(self, msg):
+        """记录 /odom 的当前航向，供启动旋转闭环使用"""
+        q = msg.pose.pose.orientation
+        _, _, yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+        self.odom_yaw = yaw
+        self.odom_x = msg.pose.pose.position.x
+        self.odom_y = msg.pose.pose.position.y
+        return
+
+    def set_startup_phase(self, new_phase, expected=None):
+        """启动阶段切换；expected 不为空时校验前置状态，防止旋转未完成就进入识别"""
+        if expected is not None and self.startup_phase != expected:
+            rospy.logerr('[启动状态] 期望 %s，当前 %s，拒绝切换到 %s' % (
+             expected, self.startup_phase, new_phase))
+            return False
+        else:
+            old_phase = self.startup_phase
+            self.startup_phase = new_phase
+            rospy.set_param('/startup_phase', new_phase)
+            rospy.loginfo('[启动状态] %s -> %s' % (old_phase, new_phase))
+            return True
+            return
+
+    def odom_yaw_delta_deg(self):
+        """返回相对启动旋转起点的航向变化（度），用于初始位姿补偿"""
+        if self.odom_yaw is None or self.odom_yaw_start is None:
+            return 0.0
+        return math.degrees(self._normalize_angle(self.odom_yaw - self.odom_yaw_start))
+
+    def _stop_base(self):
+        """连续发布零速度，确保底盘确实停住"""
+        stop = Twist()
+        for _ in range(5):
+            self.pub.publish(stop)
+            rospy.sleep(0.05)
+
+        return
+
+    def _pulse_turn(self, ang_rad, speed=AIM_FINE_TUNE_MIN_WZ, max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME):
+        """按角度发一个短脉冲后立即停车：用时间宽度代替持续小速度，绕过底盘低速死区。
+        ang_rad 为期望转角（正=逆时针），speed 必须高于底盘实测死区。
+        返回本次实际使用的角速度；未执行时返回 0.0。
+        """
+        limit = math.radians(abs(float(max_deg)))
+        ang = max(-limit, min(limit, float(ang_rad)))
+        speed = abs(float(speed))
+        if abs(ang) < 0.0001 or speed <= 0.0:
+            return 0.0
+        duration = min(abs(ang) / speed, float(max_time))
+        wz = speed if ang > 0 else -speed
+        msg = Twist()
+        msg.angular.z = wz
+        end_t = rospy.get_time() + duration
+        rate = rospy.Rate(20)
+        while rospy.get_time() < end_t and not rospy.is_shutdown():
+            self.pub.publish(msg)
+            rate.sleep()
+
+        self._stop_base()
+        return wz
+
+    def _pulse_turn_px(self, err_px, speed=AIM_FINE_TUNE_MIN_WZ, max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME):
+        """像素误差 -> 转角脉冲（模板靶用）。符号与原速度控制一致：err>0 时顺时针修正。"""
+        return self._pulse_turn(-float(err_px) / float(AIM_PX_PER_RAD), speed=speed, max_deg=max_deg, max_time=max_time)
+
+    def _pulse_turn_rad(self, err_rad, speed=AIM_FINE_TUNE_MIN_WZ, max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME):
+        """角度误差（弧度）-> 转角脉冲（AR 靶 dx 约等于弧度）。符号同比例控制：取负修正。"""
+        return self._pulse_turn(-float(err_rad), speed=speed, max_deg=max_deg, max_time=max_time)
+
+    def _turn_by_odom(self, ang_rad, max_speed=AIM_ROTATE_SPEED, min_speed=AIM_TURN_MIN_WZ, tol_deg=AIM_TURN_TOL_DEG, max_deg=AIM_ROTATE_MAX_DEG, timeout=AIM_TURN_TIMEOUT, rate_hz=20.0):
+        """按 /odom 航向闭环转指定角度。
+        与定时长脉冲的区别：结束条件是「实际转过了目标角度」，不是「发了多久」，
+        因此底盘加减速斜坡、cmd_vel 看门狗导致的空转都能被自动补偿。
+        ang_rad > 0 为逆时针；返回最后一次角速度指令（0 表示未执行）。
+        """
+        if self.odom_yaw is None:
+            # /odom 无航向数据时退回定时脉冲转向，保证车仍能转动，
+            # 而不是直接放弃（否则 wz=0，车不动，永远对准不了、开不了炮）。
+            return self._pulse_turn(ang_rad, speed=AIM_FINE_TUNE_MIN_WZ,
+                                    max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME)
+        else:
+            limit = math.radians(abs(float(max_deg)))
+            ang = max(-limit, min(limit, float(ang_rad)))
+            if abs(ang) < math.radians(0.05):
+                return 0.0
+            target = self._normalize_angle(self.odom_yaw + ang)
+            tol = math.radians(abs(float(tol_deg)))
+            max_speed = abs(float(max_speed))
+            min_speed = abs(float(min_speed))
+            if max_speed < min_speed:
+                max_speed = min_speed
+            t_start = rospy.get_time()
+            deadline = t_start + float(timeout)
+            rate = rospy.Rate(float(rate_hz))
+            wz = 0.0
+            best = None
+            best_t = t_start
+            while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
+                now = rospy.get_time()
+                err = self._normalize_angle(target - self.odom_yaw)
+                if abs(err) <= tol:
+                    break
+                if best is None or abs(err) < best - math.radians(0.05):
+                    best = abs(err)
+                    best_t = now
+                elif now - t_start > AIM_TURN_START_GRACE and now - best_t > AIM_TURN_STALL_TIME:
+                    rospy.logwarn('[底盘] 转向停摆：目标 %.2f 度，已输出 %.2f rad/s 持续 %.2f s，/odom 实际仅转过 %.3f 度。若反复出现且实际转角接近 0，说明车没执行速度指令：请用 rostopic info /cmd_vel 检查是否有其他节点在抢速度，或用 rostopic echo /odom 确认里程计仍在更新' % (
+                     math.degrees(ang), wz, now - t_start,
+                     math.degrees(ang - err)))
+                    break
+                wz = 2.5 * err
+                wz = max(-max_speed, min(max_speed, wz))
+                if abs(wz) < min_speed:
+                    wz = min_speed if err > 0 else -min_speed
+                msg = Twist()
+                msg.angular.z = wz
+                self.pub.publish(msg)
+                rate.sleep()
+
+            self._stop_base()
+            return wz
+
+    def _turn_odom_px(self, err_px, **kwargs):
+        """像素误差 -> 航向闭环转向（模板靶）。err>0 时顺时针修正，与比例控制同向。"""
+        if self.odom_yaw is None:
+            return self._pulse_turn_px(err_px)
+        else:
+            return self._turn_by_odom((-float(err_px) / float(AIM_PX_PER_RAD)), **kwargs)
+
+    def _turn_odom_rad(self, err_rad, **kwargs):
+        """角度误差（弧度，正值=目标在右）-> 航向闭环转向（AR 靶）。"""
+        if self.odom_yaw is None:
+            return self._pulse_turn_rad(err_rad)
+        else:
+            return self._turn_by_odom((-float(err_rad)), **kwargs)
+
+    def reset_t2_track(self):
+        """切到第三靶时清空横向速度估计，避免把上一个靶的运动数据带进来"""
+        self._t2_vx = 0.0
+        self._t2_vx_n = 0
+        self._t2_vx_t = None
+        self._t2_samples = []
+        return
+
+    def estimate_t2_vx(self, dx, now, dist):
+        """移动靶横向速度估计：短窗最小二乘线性回归（/odom 航向补偿版）。
+
+        为什么替换逐帧差分 + 低通：靶是正弦式往复平移，差分受单帧检测噪声影响大，
+        低通又会衰减速度幅值并引入相位滞后，导致提前量偏小、弹着点总落在靶后。
+        回归在窗口内拟合斜率，噪声被整窗平均，估计的是窗口中心时刻的速度，
+        更接近「当下真实横向速度」，提前量更准。
+
+        样本存「方位角 + 采样时航向」，回归前统一换算回当前车体系：
+        实测一次 2.6 度的微调会被未补偿的回归误读成 vx≈-0.15 m/s 的靶运动，
+        提前量据此反向猛修、越修越偏。
+
+        窗口内样本凑不齐（丢帧/老化）时，短时间内沿用上一次有效速度，
+        避免开火瞬间提前量突然归零。
+
+        返回 (vx, n, held)：vx 为横向速度（m/s，正值=靶向右移），
+        n 为窗口内有效样本数，held 为 True 表示本次是沿用的旧速度。
+        """
+        yaw = self.odom_yaw
+        bearing = None
+        if dist is not None and dist > 0.15 and yaw is not None:
+            fwd = math.sqrt(max(dist * dist - dx * dx, 1e-06))
+            bearing = math.atan2(dx, fwd)
+        samples = self._t2_samples
+        samples.append((now, dx, dist, bearing, yaw))
+        cutoff = now - AR2_VX_WINDOW_SEC
+        samples = [s for s in samples if s[0] >= cutoff]
+        self._t2_samples = samples
+        n = len(samples)
+        self._t2_vx_n = n
+        if n < AR2_VX_MIN_SAMPLES:
+            if self._t2_vx_t is not None and now - self._t2_vx_t <= AR2_VX_HOLD_SEC:
+                return (self._t2_vx, n, True)
+            return (0.0, n, False)
+        else:
+            pts = []
+            for t, x, d, b, y in samples:
+                if b is not None and y is not None and yaw is not None and d is not None and d > 0.15:
+                    pts.append((t, d * math.sin(b + self._normalize_angle(yaw - y))))
+                else:
+                    pts.append((t, x))
+
+            t_mean = sum(p[0] for p in pts) / n
+            x_mean = sum(p[1] for p in pts) / n
+            num = 0.0
+            den = 0.0
+            for t, x in pts:
+                dt = t - t_mean
+                num += dt * (x - x_mean)
+                den += dt * dt
+
+            if den <= 1e-09:
+                return (0.0, n, False)
+            vx = num / den
+            if abs(vx) > AR2_VX_MAX:
+                self._t2_samples = samples[1:]
+                return (
+                 0.0, self._t2_vx_n, False)
+            self._t2_vx = vx
+            self._t2_vx_t = now
+            return (vx, n, False)
+
+    @staticmethod
+    def _marker_range(marker):
+        """AR 码到相机的真实距离(m)：取三分量模长，与 frame 命名 / 轴朝向无关"""
+        p = marker.pose.pose.position
+        return math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+
+    @staticmethod
+    def _aim_bearing(dx, dist):
+        """横向偏差(m) -> 需要转的角度(rad，正值=目标在右侧)。
+
+        必须走 atan(dx/距离)：旧写法直接把「米」当「弧度」用，
+        靶距 2 m 时实际只该转 atan(0.135/2)=3.9°，却转了 7.7°，
+        闭环增益≈2 -> 纠正后偏差反向且不减小，来回摆甚至越摆越大。
+        """
+        return math.atan2(float(dx), max(float(dist), 0.15))
+
+    def _orbit_aim(self, est, dx, dy, dist):
+        """喂一帧给圆周估计器，返回这一帧真正用于对准的量。
+
+        返回 (aim_dx, aim_dist, can_fire, orb)：
+            aim_dx   对准基准横向偏差（米）。码在绕圈时是圆心，否则是本帧瞬时值
+            aim_dist 换算角度用的距离（米）
+            can_fire 是否允许开火：绕圈时必须攒够覆盖率，否则圆心不可信；
+                     静止码攒够 AIM_ORBIT_MIN_SAMPLES 帧即可，
+                     目的是不让「单帧撞运气」决定这一炮
+            orb      原始估计结果，供日志输出（radius/coverage/phase_mean 等）
+        """
+        yaw = self.odom_yaw
+        est.add(dx, dy, dist, yaw, rospy.get_time())
+        orb = est.estimate(rospy.get_time())
+        if orb['valid'] and orb['rotating']:
+            return (orb['center_dx'], max(orb['dist_mean'], 0.15), orb['trusted'], orb)
+        if orb['valid'] and orb['radius'] >= AIM_ORBIT_STATIC_MAX_RADIUS and orb['wait'] < AIM_ORBIT_MAX_WAIT:
+            return (dx, dist, False, orb)
+        return (
+         dx, dist, orb['n'] >= AIM_ORBIT_MIN_SAMPLES, orb)
+
+    def wait_pose_stable(self, window=STARTUP_STABLE_WINDOW, max_delta_deg=STARTUP_STABLE_DELTA_DEG, timeout=3.0):
+        """在 window 时间内航向变化小于阈值，才认为姿态稳定"""
+        if self.odom_yaw is None:
+            return False
+        else:
+            max_delta = math.radians(abs(float(max_delta_deg)))
+            end_t = rospy.get_time() + float(timeout)
+            last_yaw = self.odom_yaw
+            while rospy.get_time() < end_t and not rospy.is_shutdown():
+                rospy.sleep(float(window))
+                if self.odom_yaw is None:
+                    return False
+                delta = abs(self._normalize_angle(self.odom_yaw - last_yaw))
+                if delta <= max_delta:
+                    return True
+                last_yaw = self.odom_yaw
+
+            return False
+            return
+
+    def rotate_exact(self, angle_deg, max_speed=STARTUP_ROTATE_MAX_SPEED, min_speed=STARTUP_ROTATE_MIN_SPEED, tol_deg=STARTUP_ROTATE_TOL_DEG, timeout=STARTUP_ROTATE_TIMEOUT, settle_time=STARTUP_SETTLE_TIME, retries=STARTUP_ROTATE_RETRIES):
+        """基于 /odom 航向闭环的原地旋转。
+        angle_deg > 0 为逆时针，< 0 为顺时针。
+        只有角度进入容差且停车后姿态稳定时才返回 True。
+        """
+        try:
+            angle_deg = float(angle_deg)
+        except (TypeError, ValueError):
+            rospy.logerr('[启动旋转] 非法角度：%r' % (angle_deg,))
+            return False
+
+        if abs(angle_deg) < 1e-06:
+            return True
+        else:
+            deadline = rospy.get_time() + 10.0
+            while self.odom_yaw is None and rospy.get_time() < deadline and not rospy.is_shutdown():
+                rospy.sleep(0.05)
+
+            if self.odom_yaw is None:
+                rospy.logerr('[启动旋转] 10 秒内未收到 /odom，放弃旋转，识别流程不会启动')
+                return False
+            self.odom_yaw_start = self.odom_yaw
+            target_yaw = self._normalize_angle(self.odom_yaw + math.radians(angle_deg))
+            tol = math.radians(abs(float(tol_deg)))
+            rate = rospy.Rate(20)
+            direction_text = '逆时针' if angle_deg > 0 else '顺时针'
+            rospy.loginfo('[启动旋转] 目标：%s %.1f 度，容差 %.1f 度' % (
+             direction_text, abs(angle_deg), abs(float(tol_deg))))
+            try:
+                try:
+                    for attempt in range(1, int(retries) + 2):
+                        attempt_deadline = rospy.get_time() + float(timeout)
+                        while not rospy.is_shutdown() and rospy.get_time() < attempt_deadline:
+                            err = self._normalize_angle(target_yaw - self.odom_yaw)
+                            if abs(err) <= tol:
+                                break
+                            speed = 2.0 * err
+                            speed = max(-float(max_speed), min(float(max_speed), speed))
+                            if abs(speed) < float(min_speed):
+                                speed = float(min_speed) if err > 0 else -float(min_speed)
+                            msg = Twist()
+                            msg.angular.z = speed
+                            self.pub.publish(msg)
+                            rate.sleep()
+
+                        self._stop_base()
+                        rospy.sleep(float(settle_time))
+                        if not self.wait_pose_stable():
+                            rospy.logwarn('[启动旋转] 第 %d 次：停车后姿态仍未稳定' % attempt)
+                            continue
+                        err = self._normalize_angle(target_yaw - self.odom_yaw)
+                        if abs(err) <= tol:
+                            self.rotate_angle_done = math.degrees(self._normalize_angle(self.odom_yaw - self.odom_yaw_start))
+                            rospy.loginfo('[启动旋转] 完成：目标 %.1f 度，实际 %.2f 度，误差 %.2f 度' % (
+                             angle_deg, self.rotate_angle_done, math.degrees(err)))
+                            return True
+                        rospy.logwarn('[启动旋转] 第 %d 次未达目标：剩余误差 %.2f 度，准备重试' % (
+                         attempt, math.degrees(err)))
+
+                    rospy.logerr('[启动旋转] 重试后仍未达到 %.1f 度（容差 %.1f 度），取消识别流程' % (
+                     angle_deg, abs(float(tol_deg))))
+                    return False
+                except Exception as exc:
+                    rospy.logerr('[启动旋转] 执行异常：%s' % exc)
+                    return False
+
+            finally:
+                self._stop_base()
+
+            return
+            return
+
+    def move_by_odom(self, vx, vy, dist_m, tol_m=END_MOVE_TOL_M, timeout=END_MOVE_TIMEOUT, log_tag='终点'):
+        """按 /odom 实际位移闭环走定长（全向平移，不旋转）。
+
+        与开环定时的区别：结束条件是「沿指令方向实际走过的投影位移」，
+        加速斜坡、实际速度低于指令、看门狗丢指令都会被自动补偿。
+        返回实际走过的位移（米），未执行返回 0.0。
+        """
+        if self.odom_x is None or self.odom_y is None:
+            rospy.logwarn('[%s] 尚无 /odom 位置反馈，无法闭环行走，本段跳过' % log_tag)
+            return 0.0
+        else:
+            speed_cmd = math.hypot(float(vx), float(vy))
+            if speed_cmd < 1e-06 or dist_m <= 0.0:
+                return 0.0
+            ux = float(vx) / speed_cmd
+            uy = float(vy) / speed_cmd
+            target = float(dist_m) / max(float(END_ODOM_DIST_SCALE), 0.001)
+            x0 = self.odom_x
+            y0 = self.odom_y
+            t_start = rospy.get_time()
+            deadline = t_start + float(timeout)
+            rate = rospy.Rate(20)
+            best = 0.0
+            best_t = t_start
+            travelled = 0.0
+            while not rospy.is_shutdown() and rospy.get_time() < deadline:
+                if self.odom_x is None or self.odom_y is None:
+                    break
+                now = rospy.get_time()
+                travelled = (self.odom_x - x0) * ux + (self.odom_y - y0) * uy
+                remaining = target - travelled
+                if remaining <= tol_m:
+                    break
+                if travelled > best + 0.005:
+                    best = travelled
+                    best_t = now
+                elif now - t_start > END_MOVE_START_GRACE and now - best_t > END_MOVE_STALL_TIME:
+                    rospy.logwarn('[%s] 平移停摆：目标 %.3f m，实际仅 %.3f m，检查 /cmd_vel 是否被占用、底盘平移死区或 /odom 是否仍更新' % (
+                     log_tag, target, travelled))
+                    break
+                v = min(speed_cmd, END_MOVE_SLOW_GAIN * remaining)
+                v = max(END_MOVE_MIN_SPEED, v)
+                msg = Twist()
+                msg.linear.x = ux * v
+                msg.linear.y = uy * v
+                self.pub.publish(msg)
+                rate.sleep()
+
+            self._stop_base()
+            rospy.loginfo('[%s] 位移闭环结束：目标 %.3f m，/odom 实际 %.3f m（标定系数 %.3f）' % (
+             log_tag, target, travelled, END_ODOM_DIST_SCALE))
+            return travelled
+
+    def end(self):
+        """终点停车：走满设定位移后主动刹停（原来是开环定时 1.8 s，持续偏短）。"""
+        self.move_by_odom(END_MOVE_VX, END_MOVE_VY, END_MOVE_DIST_M)
+        return
+
+    def find_cb(self, data):
+        global case
+        global flog0
+        global flog1
+        global id
+        global point_msg
+        if self.find_cb_executed:
+            return
+        if case != 0:
+            return
+        id = 255
+        point_msg = data
+        # 目标丢失：find_object_2d 未检测到对象时发布 x=0, y=0, z=255
+        # （见 abot_find/src/ros/print_objects_detected_node.cpp）。
+        # 此时 x=0 不是有效像素坐标，直接计算会得到 -300px 的假误差并朝错误方向转向，
+        # 把靶甩出视野、导致越对准越偏、永远开不了炮。
+        if point_msg.z == 255 or point_msg.x == 0:
+            self._stop_base()
+            aim_report(STAGE_TARGET1_ALIGN, 'find', 'LOST', (('px_x', point_msg.x), ('z', point_msg.z)))
+            return
+        aim_center_px = FIND_AIM_CENTER_PX + FIND_AIM_OFFSET_PX
+        flog0 = point_msg.x - aim_center_px
+        flog1 = abs(flog0)
+        cur_t = rospy.get_time()
+        fields = (('px_x', point_msg.x), ('target_px', aim_center_px),
+         (
+          'aim_off_px', FIND_AIM_OFFSET_PX),
+         (
+          'err_px', flog0), ('deadband_px', FIND_DEADBAND_PX),
+         (
+          'fire_tol_px', FIND_FIRE_TOL_PX))
+        if abs(flog1) > FIND_DEADBAND_PX:
+            self._aim_hits = 0
+            wz = self._turn_odom_px(flog0, max_speed=AIM_ROTATE_SPEED, max_deg=FIND_STEP_MAX_DEG, rate_hz=FIND_TURN_RATE_HZ)
+            if wz == 0.0:
+                rospy.logwarn_throttle(5.0, '[固定靶] 转向命令为 0（odom_yaw=%s），车不会转动，无法对准。请检查 /odom 话题是否正常发布' % self.odom_yaw)
+            aim_report(STAGE_TARGET1_ALIGN, 'find', 'ROTATE', fields + (('wz', wz),))
+        elif abs(flog1) <= FIND_FIRE_TOL_PX:
+            self._stop_base()
+            self._aim_hits += 1
+            if self._aim_hits < AIM_CONFIRM_FRAMES:
+                aim_report(STAGE_TARGET1_ALIGN, 'find', 'FIRE_READY', fields + (('hits', self._aim_hits),))
+                return
+            self._aim_hits = 0
+            self.find_cb_executed = True
+            self._shoot_fields = fields
+            self._shoot_timer = rospy.Timer(rospy.Duration(2.0), self._shoot_sequence, oneshot=True)
+        else:
+            self._aim_hits = 0
+            wz = self._turn_odom_px(flog0, max_speed=AIM_ROTATE_SPEED, tol_deg=AIM_TURN_TOL_DEG)
+            aim_report(STAGE_TARGET1_ALIGN, 'find', 'FINE_TUNE', fields + (('wz', wz),))
+        return
+
+    def _fire(self, name, cmd):
+        """炮机构指令下发：记录命令名、原始字节、写入长度、耗时与累计成功/失败计数。
+
+        炮串口是只写通道（无回读、无 ACK），这里是唯一能确认“指令是否真的写到串口”的位置；
+        写失败必须留痕，否则表现为“程序认为打了、机构没响”，现场无法分辨。
+        """
+        hex_str = ' '.join('%02X' % ord(ch) for ch in cmd)
+        t0 = rospy.get_time()
+        try:
+            ret = ser.write(cmd)
+            cost = (rospy.get_time() - t0) * 1000.0
+            self._ser_ok += 1
+            rospy.loginfo('[炮串口] %s 下发成功：%s（write 返回 %s，耗时 %.2f ms，累计成功 %d / 失败 %d）' % (
+             name, hex_str, ret, cost, self._ser_ok, self._ser_err))
+            return True
+        except Exception as exc:
+            cost = (rospy.get_time() - t0) * 1000.0
+            self._ser_err += 1
+            rospy.logerr_throttle(1.0, '[炮串口] %s 下发失败：%s（耗时 %.2f ms，累计失败 %d）：%s' % (
+             name, hex_str, cost, self._ser_err, exc))
+            return False
+
+    def _shoot_sequence(self, event=None):
+        """开炮收尾序列：延迟 2 秒等底盘彻底停稳后开炮，再转场到后续目标点。
+
+        由 oneshot Timer 触发，运行在 rospy 定时器线程而非 /object_position 回调线程，
+        因此这里的 sleep / 阻塞式 goto 不会阻塞检测帧的消费。
+        """
+        global case
+        global start_case1
+        self._shoot_timer = None
+        self._stop_base()
+        self._fire('开炮', FIRE_CMD_SHOOT)
+        aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
+        rospy.sleep(0.15)
+        self._fire('上膛', FIRE_CMD_RELOAD)
+        self.goto(goals[4])
+        self.goto(goals[1])
+        rospy.sleep(1)
+        case = 1
+        start_case1 = rospy.get_time()
+        aim_next(STAGE_TARGET1_ALIGN, 'done')
+        return
+
+    def ar_cb(self, data):
+        global Max_y
+        global Min_y
+        global ar_x_0
+        global ar_x_0_abs
+        global ar_y_0
+        global case
+        global target_id1
+        global target_id2
+        ar_markers = data
+        cur_t = rospy.get_time()
+        if not self.aim_enabled:
+            return
+        else:
+            if case in (1, 2):
+                aim_report('ar_scan', 'scan', 'DETECT', (
+                 (
+                  'ids', (',').join([str(m.id) for m in data.markers])),
+                 (
+                  'n_markers', len(data.markers)),
+                 (
+                  'track_id', target_id1 if case == 1 else target_id2)))
+            for marker in data.markers:
+                if marker.id == target_id1 and case == 1:
+                    ar_x_0 = AR_DX_SIGN * marker.pose.pose.position.x
+                    ar_y_0 = marker.pose.pose.position.y
+                    aim_dx = ar_x_0 - AR1_AIM_OFFSET_M
+                    aim_dist = self._marker_range(marker)
+                    aim_dx, aim_dist, can_fire, orb = self._orbit_aim(self.orbit_t2, aim_dx, ar_y_0, aim_dist)
+                    aim_dx_abs = abs(aim_dx)
+                    aim_ang = self._aim_bearing(aim_dx, aim_dist)
+                    in_fine_zone = AR1_FIRE_TOL_M < aim_dx_abs < Yaw_th
+                    if in_fine_zone:
+                        if self._fine_tune_last_err is not None and aim_dx_abs > self._fine_tune_last_err - AIM_FINE_TUNE_PROGRESS_M:
+                            self._fine_tune_stall += 1
+                        else:
+                            self._fine_tune_stall = 0
+                        self._fine_tune_last_err = aim_dx_abs
+                    else:
+                        self._fine_tune_stall = 0
+                        self._fine_tune_last_err = None
+                    aim_saturated = in_fine_zone and can_fire and self._fine_tune_stall >= AIM_FINE_TUNE_MAX_STALL
+                    gate_y = ar_y_0
+                    if orb['valid'] and orb['center_dy'] is not None:
+                        gate_y = orb['center_dy']
+                    fields = (
+                     (
+                      'dx', ar_x_0), ('dx_eff', aim_dx), ('aim_off', AR1_AIM_OFFSET_M),
+                     (
+                      'dy', ar_y_0), ('dist', aim_dist), ('aim_deg', math.degrees(aim_ang)),
+                     (
+                      'orb_n', orb['n']), ('orb_r', orb['radius']),
+                     (
+                      'orb_cov', orb['coverage']),
+                     (
+                      'orb_ph', math.degrees(orb['phase_mean'] if orb['phase_mean'] is not None else 0.0)),
+                     (
+                      'x_tol', Yaw_th), ('y_min', Min_y), ('y_max', Max_y),
+                     (
+                      'rot_speed', AIM_ROTATE_SPEED),
+                     (
+                      'fire_tol', AR1_FIRE_TOL_M), ('can_fire', can_fire), ('sign', AR_DX_SIGN),
+                     (
+                      'ft_stall', self._fine_tune_stall), ('sat', aim_saturated))
+                    if aim_dx_abs >= Yaw_th:
+                        self._aim_hits = 0
+                        wz = self._turn_odom_rad(aim_ang, max_speed=AIM_ROTATE_SPEED, max_deg=AIM_ROTATE_MAX_DEG, tol_deg=AR_AIM_TURN_TOL_DEG, rate_hz=AR_AIM_TURN_RATE_HZ)
+                        aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'ROTATE', fields + (('wz', wz),))
+                    elif not Min_y <= gate_y <= Max_y:
+                        self._aim_hits = 0
+                        self._stop_base()
+                        aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'WAIT_DIST', fields)
+                    elif not can_fire and aim_dx_abs <= AIM_ORBIT_EARLY_CORRECT_M:
+                        self._aim_hits = 0
+                        self._stop_base()
+                        aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'COLLECT', fields)
+                    elif aim_dx_abs <= AR1_FIRE_TOL_M or aim_saturated:
+                        self._stop_base()
+                        self._aim_hits += 1
+                        if self._aim_hits < AIM_CONFIRM_FRAMES:
+                            aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'FIRE_READY', fields + (('hits', self._aim_hits),))
+                            continue
+                        self._aim_hits = 0
+                        if aim_saturated and aim_dx_abs > AR1_FIRE_TOL_M:
+                            aim_event(STAGE_TARGET2_ALIGN, 'SHOOT_DEGRADED', fields + (('residual_dx', aim_dx),))
+                        aim_event(STAGE_TARGET2_ALIGN, 'SHOOT', fields + (('hits', AIM_CONFIRM_FRAMES),))
+                        rospy.sleep(AR1_FIRE_DELAY_SEC)
+                        self._fire('开炮', FIRE_CMD_SHOOT)
+                        rospy.sleep(AR1_RELOAD_DELAY_SEC)
+                        self._fire('上膛', FIRE_CMD_RELOAD)
+                        rospy.sleep(AR1_TRANSITION_DELAY_SEC)
+                        self.aim_enabled = False
+                        self.goto(goals[5])
+                        self.goto(goals[2])
+                        self.aim_enabled = True
+                        self._aim_hits = 0
+                        rospy.sleep(AR1_POST_NAV_DELAY_SEC)
+                        case = 2
+                        aim_next(STAGE_TARGET2_ALIGN, 'done', [m.id for m in data.markers])
+                        self.orbit_t2.clear()
+                        self._fine_tune_stall = 0
+                        self._fine_tune_last_err = None
+                        self.reset_t2_track()
+                        # case 已在本帧循环内改为 2，而本帧 AR 数据是十余秒前（上面两次 goto）
+                        # 的旧观测；若继续遍历本帧剩余 marker，会立即进入 target3 分支并用旧位姿
+                        # 判定，AR2_CONFIRM_FRAMES=1 只需一帧即可开炮，导致车未到位就误开炮。
+                        # 结束本次回调，第三靶必须等新一帧 AR 数据。
+                        return
+                    else:
+                        self._aim_hits = 0
+                        wz = self._turn_odom_rad(aim_ang, max_speed=AIM_ROTATE_SPEED, tol_deg=AR_AIM_TURN_TOL_DEG, rate_hz=AR_AIM_TURN_RATE_HZ)
+                        aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'FINE_TUNE', fields + (('wz', wz),))
+                if marker.id == target_id2 and case == 2:
+                    ar_x_0 = AR_DX_SIGN * marker.pose.pose.position.x
+                    aim_dist = self._marker_range(marker)
+                    vx, vx_n, vx_held = self.estimate_t2_vx(ar_x_0, cur_t, aim_dist)
+                    lead = 0.0
+                    if AR2_LEAD_ENABLE and (vx_n >= AR2_VX_MIN_SAMPLES or vx_held):
+                        lead = max(-AR2_LEAD_MAX_M, min(AR2_LEAD_MAX_M, vx * AR2_LEAD_TOTAL_SEC))
+                    aim_dx = ar_x_0 - AR2_AIM_OFFSET_M + lead
+                    ar_x_0_abs = abs(aim_dx)
+                    aim_ang = self._aim_bearing(aim_dx, aim_dist)
+                    fields = (('dx', ar_x_0), ('dx_eff', aim_dx), ('aim_off', AR2_AIM_OFFSET_M),
+                     (
+                      'lead', lead), ('vx', vx), ('vx_n', vx_n), ('vx_hold', vx_held),
+                     (
+                      'dist', aim_dist), ('aim_deg', math.degrees(aim_ang)),
+                     (
+                      'x_tol', Yaw_th1), ('rot_speed', AIM_ROTATE_SPEED),
+                     (
+                      'fire_tol', AR2_FIRE_TOL_M), ('sign', AR_DX_SIGN))
+                    if ar_x_0_abs <= AR2_FIRE_TOL_M:
+                        self._stop_base()
+                        self._aim_hits += 1
+                        if self._aim_hits < AR2_CONFIRM_FRAMES:
+                            aim_report(STAGE_TARGET3_ALIGN, 'ar2', 'FIRE_READY', fields + (('hits', self._aim_hits),))
+                            continue
+                        self._aim_hits = 0
+                        aim_event(STAGE_TARGET3_ALIGN, 'SHOOT', fields + (('hits', AR2_CONFIRM_FRAMES),))
+                        rospy.sleep(AR2_FIRE_DELAY_SEC)
+                        self._fire('开炮', FIRE_CMD_SHOOT)
+                        rospy.sleep(AR2_RELOAD_DELAY_SEC)
+                        self._fire('上膛', FIRE_CMD_RELOAD)
+                        case = 3
+                        aim_next(STAGE_TARGET3_ALIGN, 'done', [m.id for m in data.markers])
+                        navi.goto(goals[3])
+                        navi.end()
+                        if AUTO_FLOW:
+                            navi.speak_and_wait('任务完成', marker='任务完成', timeout=20.0)
+                        rospy.sleep(1)
+                    else:
+                        self._aim_hits = 0
+                        wz = self._turn_odom_rad(aim_ang, max_speed=AIM_ROTATE_SPEED, tol_deg=AR_AIM_TURN_TOL_DEG, rate_hz=AR_AIM_TURN_RATE_HZ)
+                        aim_report(STAGE_TARGET3_ALIGN, 'ar2', 'FINE_TUNE', fields + (('wz', wz),))
+
+            return
+
+    def target_id1_callback(self, msg):
+        global target_id1
+        target_id1 = msg.data
+        rospy.loginfo('收到旋转靶编号（算术结果）: %d', target_id1)
+        return
+
+    def target_id2_callback(self, msg):
+        global target_id2
+        target_id2 = msg.data
+        rospy.loginfo('收到移动靶编号（水果编号）: %d', target_id2)
+        return
+
+    def apply_vision_targets(self, data):
+        """把识别结果写入两个全局靶位编号并发布到话题：
+        旋转靶编号 = 算术运算结果(answer)，移动靶编号 = 水果编号(code)。
+        """
+        global target_id1
+        global target_id2
+        if not data:
+            rospy.logerr('未读取到识别结果，无法确定靶位编号')
+            return False
+        else:
+            answer = data.get('answer')
+            code = data.get('code')
+            if answer is None or code is None:
+                rospy.logerr('识别结果不完整：算术结果=%s，水果编号=%s，无法确定靶位' % (
+                 answer, code))
+                return False
+            target_id1 = int(answer)
+            target_id2 = int(code)
+            self.target_id1_pub.publish(Int32(data=target_id1))
+            self.target_id2_pub.publish(Int32(data=target_id2))
+            rospy.loginfo('旋转靶编号（算术结果）：%d' % target_id1)
+            rospy.loginfo('移动靶编号（水果编号）：%d（%s）' % (target_id2, data.get('fruit') or ''))
+            return True
+            return
+
+    def _amcl_cb(self, msg):
+        if not self.amcl_ready:
+            p = msg.pose.pose.position
+            rospy.loginfo('AMCL 定位：x=%.2f y=%.2f' % (p.x, p.y))
+        self.amcl_ready = True
+        return
+
+    def _tts_done_cb(self, msg):
+        """播报结束回调：记录本次播报文本并置位完成事件"""
+        self.tts_last_text = msg.data or ''
+        self.tts_done_event.set()
+        rospy.loginfo('收到播报完成事件：%s' % self.tts_last_text)
+        return
+
+    def arm_tts_wait(self):
+        """在触发语音录制前清空事件，避免拿到上一轮残留的完成事件（竞态）"""
+        self.tts_done_event.clear()
+        self.tts_last_text = ''
+        return
+
+    def speak_and_wait(self, text, marker=None, timeout=30.0, wait_conn=5.0):
+        """播报一条语音，并等待 tts_subscribe 真正播放结束。
+        marker 用于在 /tts_done 事件里匹配本次播报（默认取整句文本）。
+        返回 True 表示确认播放完成；超时/无 TTS 时返回 False，由调用方兜底。
+        """
+        if not hasattr(self, 'tts_sub'):
+            rospy.logwarn('TTS 订阅未启用，跳过播报：%s' % text)
+            return False
+        self.arm_tts_wait()
+        deadline = rospy.get_time() + wait_conn
+        while self.arrive_pub.get_num_connections() == 0 and rospy.get_time() < deadline and not rospy.is_shutdown():
+            rospy.sleep(0.1)
+
+        rospy.loginfo('语音播报：%s' % text)
+        self.arrive_pub.publish(String(data=text))
+        return self.wait_broadcast_done(marker or text, timeout=timeout)
+
+    def wait_broadcast_done(self, marker='比赛开始', timeout=30.0):
+        """等「本局开始」的播报真正播放完。
+        必须等带 marker 的事件，避免把识别阶段的播报误当成本局开始播报；
+        超时则返回 False，由调用方决定兜底策略。
+        """
+        start_t = rospy.get_time()
+        while not rospy.is_shutdown() and rospy.get_time() - start_t < timeout:
+            if not self.tts_done_event.is_set():
+                rospy.sleep(0.1)
+                continue
+            self.tts_done_event.clear()
+            text = self.tts_last_text
+            if text.startswith('ERROR:'):
+                rospy.logwarn('TTS 播报失败：%s' % text)
+                if marker in text:
+                    return False
+                continue
+            if marker in text:
+                rospy.loginfo('本局播报完成：%s' % text)
+                return True
+            rospy.loginfo('忽略其它播报完成事件：%s' % text)
+
+        rospy.logwarn('等待本局播报完成超时（%.0f 秒）' % timeout)
+        return False
+
+    def set_pose(self, p):
+        if self.move_base is None:
+            return False
+        else:
+            x, y, th = p
+            pose = PoseWithCovarianceStamped()
+            pose.header.stamp = rospy.Time.now()
+            pose.header.frame_id = 'map'
+            pose.pose.pose.position.x = x
+            pose.pose.pose.position.y = y
+            q = transformations.quaternion_from_euler(0.0, 0.0, th / 180.0 * pi)
+            pose.pose.pose.orientation.x = q[0]
+            pose.pose.pose.orientation.y = q[1]
+            pose.pose.pose.orientation.z = q[2]
+            pose.pose.pose.orientation.w = q[3]
+            pose.pose.covariance[0] = 0.25
+            pose.pose.covariance[7] = 0.25
+            pose.pose.covariance[35] = 0.0685
+            self.set_pose_pub.publish(pose)
+            return True
+            return
+
+    def _done_cb(self, status, result):
+        rospy.loginfo('navigation done! status:%d result:%s' % (status, result))
+        return
+
+    def _active_cb(self):
+        rospy.loginfo('[Navi] navigation has be actived')
+        return
+
+    def _feedback_cb(self, feedback):
+        msg = feedback
+        return
+
+    def rotate(self, angle_deg=-90.0, speed=0.6):
+        """原地旋转指定角度（默认 -90 度，即顺时针 90 度）：按角速度积分控制，转完立即停车"""
+        speed = abs(float(speed))
+        angle_deg = float(angle_deg)
+        if speed <= 0.0 or angle_deg == 0.0:
+            return False
+        duration = abs(angle_deg) * pi / 180.0 / speed
+        direction = 1.0 if angle_deg >= 0 else -1.0
+        msg = Twist()
+        msg.angular.z = direction * speed
+        rate = rospy.Rate(20)
+        end_t = rospy.get_time() + duration
+        rospy.loginfo('[底盘] 原地旋转 %.0f 度（角速度 %.2f rad/s，约 %.1f 秒）' % (
+         angle_deg, speed, duration))
+        while rospy.get_time() < end_t and not rospy.is_shutdown():
+            self.pub.publish(msg)
+            rate.sleep()
+
+        self.pub.publish(Twist())
+        rospy.sleep(0.3)
+        rospy.loginfo('[底盘] 旋转完成，已停车')
+        return True
+
+    def goto(self, p):
+        rospy.loginfo('[导航系统] 正在前往 %s 点' % p)
+        goal = MoveBaseGoal()
+        goal.target_pose.header.frame_id = 'map'
+        goal.target_pose.header.stamp = rospy.Time.now()
+        goal.target_pose.pose.position.x = p[0]
+        goal.target_pose.pose.position.y = p[1]
+        q = transformations.quaternion_from_euler(0.0, 0.0, p[2] / 180.0 * pi)
+        goal.target_pose.pose.orientation.x = q[0]
+        goal.target_pose.pose.orientation.y = q[1]
+        goal.target_pose.pose.orientation.z = q[2]
+        goal.target_pose.pose.orientation.w = q[3]
+        self.move_base.send_goal(goal, self._done_cb, self._active_cb, self._feedback_cb)
+        result = self.move_base.wait_for_result(rospy.Duration(60))
+        if not result:
+            self.move_base.cancel_goal()
+            rospy.loginfo('[导航系统] 导航已超时')
+            return False
+        state = self.move_base.get_state()
+        if state == GoalStatus.SUCCEEDED:
+            rospy.loginfo('成功到达目标点 %s ' % p)
+            return True
+        rospy.logwarn('[导航系统] 未能到达目标点 %s（状态 %d）：检查初始位姿 / 代价地图 / 障碍物' % (
+         p, state))
+        return False
+
+    def cancel(self):
+        self.move_base.cancel_all_goals()
+        return True
+
+
+if __name__ == '__main__':
+    rospy.init_node('navigation_demo', anonymous=True)
+    goalListX = rospy.get_param('~goalListX', '2.0, 2.0,2.0')
+    goalListY = rospy.get_param('~goalListY', '2.0, 4.0,2.0')
+    goalListYaw = rospy.get_param('~goalListYaw', '0, 90.0,2.0')
+    goals = [[float(x), float(y), float(yaw)] for x, y, yaw in zip(goalListX.split(','), goalListY.split(','), goalListYaw.split(','))]
+    navi = navigation_demo()
+    do_vision = VISION_ONLY and not NAV_ONLY
+    do_startup_rotate = STARTUP_ROTATE_BEFORE_VISION and do_vision
+    if do_vision:
+        # ---- 任务启动闸门 ----
+        # 底层驱动加载完成（navigation_demo 构造返回：炮机构串口已打开、
+        # move_base 服务已连接、/odom 与相机等话题订阅已建立）后，显示提示并等待输入。
+        # 仅输入 1 才触发任务流程（前进 40 cm -> 旋转 -> 大模型识别 -> 后续打靶）；
+        # 输入其它内容则继续等待，小车保持停止（此前未发布过任何速度指令）。
+        rospy.loginfo('[启动检查] 底层驱动加载完成，等待启动指令')
+        try:
+            user_input = raw_input('请输入1启动任务: ')
+            while user_input.strip() != '1':
+                user_input = raw_input('请输入1启动任务: ')
+        except EOFError:
+            rospy.logerr('[启动检查] 输入通道已关闭（未收到 1），小车保持停止，退出')
+            sys.exit(1)
+        # 新启动行为：先向前直线行走 40 cm（/odom 位移闭环），到位后再旋转、再识别。
+        # 前进期间 /startup_phase 保持 BOOT，后续 ROTATING 期望 BOOT 的校验不受影响。
+        deadline = rospy.get_time() + 10.0
+        while (navi.odom_x is None or navi.odom_y is None) and not rospy.is_shutdown() and rospy.get_time() < deadline:
+            rospy.sleep(0.05)
+        if navi.odom_x is None or navi.odom_y is None:
+            rospy.logerr('[启动前进] 10 秒内未收到 /odom 位置反馈，取消后续流程')
+            sys.exit(1)
+        moved = navi.move_by_odom(STARTUP_MOVE_SPEED, 0.0, STARTUP_MOVE_DIST_M, log_tag='启动前进')
+        if moved < STARTUP_MOVE_DIST_M - END_MOVE_TOL_M:
+            rospy.logerr('[启动前进] 未走完目标距离（实际 %.3f m），取消后续流程' % moved)
+            sys.exit(1)
+    if do_startup_rotate:
+        if not navi.set_startup_phase(STARTUP_PHASE_ROTATING, expected=STARTUP_PHASE_BOOT):
+            sys.exit(1)
+        rotate_ok = navi.rotate_exact(STARTUP_ROTATE_ANGLE, max_speed=float(rospy.get_param('~startup_rotate_speed', STARTUP_ROTATE_MAX_SPEED)), min_speed=STARTUP_ROTATE_MIN_SPEED, tol_deg=float(rospy.get_param('~startup_rotate_tolerance', STARTUP_ROTATE_TOL_DEG)), timeout=float(rospy.get_param('~startup_rotate_timeout', STARTUP_ROTATE_TIMEOUT)), settle_time=float(rospy.get_param('~startup_settle_time', STARTUP_SETTLE_TIME)), retries=STARTUP_ROTATE_RETRIES)
+        if not rotate_ok:
+            rospy.logerr('启动旋转异常或未达到目标角度，取消图像识别流程')
+            sys.exit(1)
+        if not navi.set_startup_phase(STARTUP_PHASE_ROTATED, expected=STARTUP_PHASE_ROTATING):
+            sys.exit(1)
+        if not navi.set_startup_phase(STARTUP_PHASE_RECOGNIZING, expected=STARTUP_PHASE_ROTATED):
+            sys.exit(1)
+        rospy.loginfo('启动旋转完成且姿态稳定，开始图像识别')
+    elif do_vision:
+        if not navi.set_startup_phase(STARTUP_PHASE_RECOGNIZING, expected=STARTUP_PHASE_BOOT):
+            sys.exit(1)
+    vision_data = None
+    if NAV_ONLY:
+        print '[仅导航模式] 跳过视觉识别，仅执行到达固定点位'
+    elif VISION_ONLY:
+        _rc = run_vision_only()
+        print '[视觉识别] 识别流程结束（退出码 %d），已停止调用识别模型' % _rc
+        vision_data = show_vision_numbers()
+    if do_vision:
+        if not navi.set_startup_phase(STARTUP_PHASE_DONE, expected=STARTUP_PHASE_RECOGNIZING):
+            sys.exit(1)
+    if AUTO_FLOW and not NAV_ONLY:
+        if not navi.apply_vision_targets(vision_data):
+            rospy.logerr('识别结果无效，无法确定旋转靶/移动靶编号，终止流程')
+            sys.exit(1)
+        target_speech = '旋转靶为 %d 号，移动靶为 %d 号' % (target_id1, target_id2)
+        announced = navi.speak_and_wait(target_speech, marker='旋转靶为', timeout=30.0)
+        if not announced:
+            rospy.logwarn('未确认靶位播报完成，继续执行打靶流程')
+        else:
+            rospy.loginfo('靶位播报完成，准备前往打靶点位')
+    if str(rospy.get_param('~use_initial_pose', True)).lower() in ('true', '1', 'yes', 'on'):
+        start_pose = [float(rospy.get_param('~initial_pose_x', 0.0)),
+         float(rospy.get_param('~initial_pose_y', 0.0)),
+         float(rospy.get_param('~initial_pose_yaw', 0.0))]
+        yaw_delta = navi.odom_yaw_delta_deg()
+        start_pose[2] += yaw_delta
+        navi.set_pose(start_pose)
+        rospy.loginfo('已发布初始位姿：x=%.2f y=%.2f yaw=%.1f（启动旋转补偿 %.1f 度）' % (
+         start_pose[0], start_pose[1], start_pose[2], yaw_delta))
+    deadline = rospy.get_time() + 15.0
+    while not navi.amcl_ready and rospy.get_time() < deadline and not rospy.is_shutdown():
+        rospy.sleep(0.2)
+
+    if navi.amcl_ready:
+        rospy.loginfo('AMCL 定位已就绪')
+    else:
+        rospy.logwarn('未收到 /amcl_pose：检查雷达 scan_filtered 话题与 AMCL 节点')
+    audio_pub = None
+    if AUTO_FLOW and not NAV_ONLY:
+        rospy.loginfo('全自动流程：靶位编号已由本次识别结果确定，无需等待 demo.py / nav_end.py')
+    elif not NAV_ONLY:
+        audio_pub = rospy.Publisher('audio_topic', String, queue_size=10)
+        rospy.loginfo('等待语音录制模块加载...')
+        deadline = rospy.get_time() + 60.0
+        while audio_pub.get_num_connections() == 0 and rospy.get_time() < deadline and not rospy.is_shutdown():
+            rospy.sleep(0.5)
+
+        if VISION_ONLY:
+            rospy.loginfo('等待靶位编号（旋转靶=算术结果，移动靶=水果编号）...')
+            deadline = rospy.get_time() + 60.0
+            while (target_id1 == 255 or target_id2 == 255) and rospy.get_time() < deadline and not rospy.is_shutdown():
+                rospy.sleep(0.5)
+
+            if target_id1 == 255 or target_id2 == 255:
+                rospy.logwarn('未收到完整靶位编号，仍继续启动（检查识别结果与 nav_end）')
+            else:
+                rospy.loginfo('靶位编号已就绪：旋转靶=%d，移动靶=%d', target_id1, target_id2)
+    else:
+        rospy.loginfo('[仅导航模式] 跳过语音录制模块等待与靶位编号等待（demo.py / nav_end.py 未调用）')
+    if NAV_ONLY:
+        rospy.loginfo('资源加载完成（move_base / 导航话题），准备前往固定点位')
+    elif AUTO_FLOW:
+        rospy.loginfo('资源加载完成（move_base / 导航话题 / 靶位编号 / 语音播报）')
+    else:
+        rospy.loginfo('资源加载完成（move_base / 导航话题 / 语音录制 / 靶位编号已就绪）')
+    print goals
+    r = rospy.Rate(1)
+    if NAV_ONLY:
+        rospy.loginfo('[仅导航模式] 跳过语音播报/录制与旋转，直接前往固定点位')
+    elif AUTO_FLOW:
+        rospy.loginfo('靶位播报完成，自动开始打靶流程')
+    else:
+        # ---- 交互入口：全部底层模块初始化完成后才提示输入 ----
+        # 关键项（任一不就绪则禁止启动）：炮机构串口、/odom 底盘反馈、move_base 导航服务；
+        # 提示项（不就绪仅告警，不阻塞）：音频模块连接、靶位编号、AMCL 定位。
+        deadline = rospy.get_time() + 30.0
+        while not rospy.is_shutdown():
+            try:
+                ser_ok = bool(ser.is_open)
+            except AttributeError:
+                ser_ok = ser.isOpen()
+            odom_ok = navi.odom_x is not None and navi.odom_yaw is not None
+            mb_ok = bool(navi.move_base.wait_for_server(rospy.Duration(0.5)))
+            if ser_ok and odom_ok and mb_ok:
+                break
+            rospy.logwarn('[启动检查] 等待底层模块就绪：串口=%s /odom=%s move_base=%s' % (
+                ser_ok, odom_ok, mb_ok))
+            if rospy.get_time() > deadline:
+                rospy.logerr('[启动检查] 底层模块 30 秒内未就绪，禁止启动；小车保持停止')
+                sys.exit(1)
+            rospy.sleep(1.0)
+
+        rospy.loginfo('[启动检查] 底层模块已就绪（串口 /odom / move_base 正常）；音频连接=%d，靶位编号=%s，AMCL=%s' % (
+            audio_pub.get_num_connections(),
+            '就绪' if (target_id1 != 255 and target_id2 != 255) else '缺失',
+            '就绪' if navi.amcl_ready else '未就绪'))
+        # 仅输入 1 才启动任务；输入其它内容或一直未输入（raw_input 阻塞等待）时，
+        # 小车保持停止——到达此处之前程序没有发布过任何打靶/导航速度指令。
+        try:
+            user_input = raw_input('输入1开始任务: ')
+            while user_input.strip() != '1':
+                user_input = raw_input('输入1开始任务: ')
+        except EOFError:
+            rospy.logerr('[启动检查] 输入通道已关闭（未收到 1），小车保持停止，退出')
+            sys.exit(1)
+
+        rospy.loginfo('开始比赛')
+        navi.arm_tts_wait()
+        for _ in range(2):
+            audio_pub.publish('audio trigger')
+            rospy.sleep(1)
+
+        tts_timeout = float(rospy.get_param('~tts_wait_timeout', 30.0))
+        announced = navi.wait_broadcast_done('比赛开始', timeout=tts_timeout)
+        if not announced:
+            rospy.logwarn('未收到本局播报完成事件，按超时兜底继续打靶流程')
+        rospy.sleep(0.3)
+    if not NAV_ONLY:
+        rotate_enable = str(rospy.get_param('~rotate_after_voice', True)).lower() in ('true', '1', 'yes', 'on')
+        if rotate_enable:
+            rospy.loginfo('播报完成，小车顺时针旋转90度')
+            navi.rotate(float(rospy.get_param('~rotate_angle', -90.0)), float(rospy.get_param('~rotate_speed', 0.6)))
+        rospy.loginfo('旋转完成，开始打靶流程')
+    if navi.goto(goals[0]):
+        rospy.sleep(1)
+        case = 0
+        start_case0 = 0.0
+    elif NAV_ONLY:
+        rospy.logerr('固定点位导航失败（先确认初始位姿与障碍物）')
+    else:
+        rospy.logerr('首个目标点导航失败，打靶流程不启动（先确认初始位姿与障碍物）')
+    while not rospy.is_shutdown():
+        r.sleep()
+
+# okay decompiling navi.pyc

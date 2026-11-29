@@ -1,0 +1,23 @@
+<launch>
+  <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
+      <param name="goalListX" value=" 1.2915, 1.2915, 1.2915, 0.318, 0.10,0.10,0.10"/>
+      <param name="goalListY" value="   -0.43529, -1.6544, -2.9508, -3.005, -1.0,-2.10,-1.0"/>
+      <param name="goalListYaw" value=" 0.0,  0.0,  0.0,  0.0,   0.0,  0.0,0.0"/>
+
+      <!-- 初始位姿：必须与机器人实际摆放位置一致，否则 move_base 找不到可通行路径 -->
+      <param name="use_initial_pose" value="true"/>
+      <param name="initial_pose_x" value="0.0"/>
+      <param name="initial_pose_y" value="0.0"/>
+      <param name="initial_pose_yaw" value="0.0"/>
+
+      <!-- 识别前：先原地逆时针旋转 +90 度，稳定后触发识别
+           （navi.py 中 STARTUP_ROTATE_BEFORE_VISION=True） -->
+      <param name="startup_rotate_speed" value="0.5"/>
+      <param name="startup_rotate_tolerance" value="1.5"/>
+      <param name="startup_rotate_timeout" value="12.0"/>
+      <param name="startup_settle_time" value="1.0"/>
+
+      <!-- 识别与播报完成后直接前往打靶点位，不再做原地旋转 -->
+  </node>
+</launch>
+

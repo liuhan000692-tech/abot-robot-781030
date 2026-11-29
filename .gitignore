@@ -1,0 +1,29 @@
+# ---------- 编译产物 ----------
+/build/
+/devel/
+/logs/
+__pycache__/
+*.pyc
+*.pyo
+
+# ---------- 大文件 / 模型权重（另行分发） ----------
+src/robot_slam/scripts/paraformer-zh/model.pt
+*.pt
+*.pth
+*.onnx
+*.bag
+*.mp4
+*.wav
+
+# ---------- 密钥文件（只提交 *.example.py） ----------
+src/abot_vlm/scripts/API_KEY.py
+src/abot_vlm/scripts/API_KEY_DOUBAO.py
+*.env
+.env
+
+# ---------- 运行产物 / 临时文件 ----------
+src/abot_vlm/temp/
+msc/
+*.log
+*.bak
+*.bak_*
