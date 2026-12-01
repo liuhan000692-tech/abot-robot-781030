@@ -422,16 +422,31 @@ class navigation_demo():
         return
 
     @staticmethod
-    def _cmd_vel_publishers():
-        """查询 /cmd_vel 的发布者节点列表；查询失败不影响主流程"""
-        try:
-            code, status, state = rospy.get_master().getSystemState()
-            for topic, nodes in state[0]:
-                if topic == '/cmd_vel':
-                    return (',').join(nodes) if nodes else 'none'
-        except Exception:
-            pass
-        return 'unknown'
+    def _cmd_vel_publishers(timeout=0.2):
+        """查询 /cmd_vel 的发布者节点列表；带超时，避免 Master 卡住时阻塞主流程。
+
+        局限：查询的是「查询时刻已注册的发布者」，不等于本时间窗内每条消息的实际来源，
+        也不能定位是哪一帧由哪个节点发出。
+        """
+        result = ['unknown']
+
+        def _query():
+            try:
+                code, status, state = rospy.get_master().getSystemState()
+                for topic, nodes in state[0]:
+                    if topic == '/cmd_vel':
+                        result[0] = (',').join(nodes) if nodes else 'none'
+                        return
+            except Exception:
+                result[0] = 'error'
+
+        th = threading.Thread(target=_query)
+        th.daemon = True
+        th.start()
+        th.join(float(timeout))
+        if th.is_alive():
+            return 'timeout'
+        return result[0]
 
     def set_startup_phase(self, new_phase, expected=None):
         """启动阶段切换；expected 不为空时校验前置状态，防止旋转未完成就进入识别"""
@@ -548,39 +563,43 @@ class navigation_demo():
             seq0 = self.odom_frames
             cmd_integral = 0.0
             end_reason = 'timeout'
-            while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
-                now = rospy.get_time()
-                err = self._normalize_angle(target - self.odom_yaw)
-                if abs(err) <= tol:
-                    # 只表示「按 /odom 判断已进入容差」，不代表车身到位或执行达标
-                    end_reason = 'within_odom_tolerance'
-                    break
-                if best is None or abs(err) < best - math.radians(0.05):
-                    best = abs(err)
-                    best_t = now
-                elif now - t_start > AIM_TURN_START_GRACE and now - best_t > AIM_TURN_STALL_TIME:
-                    self._log_turn_stall(ang, err, wz, now - t_start, seq0, cmd_integral)
-                    end_reason = 'stall'
-                    break
-                # P + D：微分项抑制接近容差时的过冲（原纯 P 在 ±0.4 rad/s 硬切处反复震荡）
-                dt = max(now - prev_t, 1e-3)
-                d_err = 0.0 if prev_err is None else (err - prev_err) / dt
-                prev_err = err
-                prev_t = now
-                raw_wz = AIM_TURN_P_GAIN * err + AIM_TURN_D_GAIN * d_err
-                raw_wz = max(-max_speed, min(max_speed, raw_wz))
-                if abs(raw_wz) < min_speed:
-                    raw_wz = min_speed if err > 0 else -min_speed
-                # 角加速度限幅：避免启停冲击与速度指令阶跃
-                max_delta = AIM_TURN_MAX_ACCEL * dt
-                wz = max(prev_wz - max_delta, min(prev_wz + max_delta, raw_wz))
-                prev_wz = wz
-                # 带符号积分：正反修正会相互抵消，得到「期望净转角」，便于与实际转角对比
-                cmd_integral += wz * dt
-                msg = Twist()
-                msg.angular.z = wz
-                self.pub.publish(msg)
-                rate.sleep()
+            try:
+                while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
+                    now = rospy.get_time()
+                    err = self._normalize_angle(target - self.odom_yaw)
+                    if abs(err) <= tol:
+                        # 只表示「按 /odom 判断已进入容差」，不代表车身到位或执行达标
+                        end_reason = 'within_odom_tolerance'
+                        break
+                    if best is None or abs(err) < best - math.radians(0.05):
+                        best = abs(err)
+                        best_t = now
+                    elif now - t_start > AIM_TURN_START_GRACE and now - best_t > AIM_TURN_STALL_TIME:
+                        self._log_turn_stall(ang, err, wz, now - t_start, seq0, cmd_integral)
+                        end_reason = 'stall'
+                        break
+                    # P + D：微分项抑制接近容差时的过冲（原纯 P 在 ±0.4 rad/s 硬切处反复震荡）
+                    dt = max(now - prev_t, 1e-3)
+                    d_err = 0.0 if prev_err is None else (err - prev_err) / dt
+                    prev_err = err
+                    prev_t = now
+                    raw_wz = AIM_TURN_P_GAIN * err + AIM_TURN_D_GAIN * d_err
+                    raw_wz = max(-max_speed, min(max_speed, raw_wz))
+                    if abs(raw_wz) < min_speed:
+                        raw_wz = min_speed if err > 0 else -min_speed
+                    # 角加速度限幅：避免启停冲击与速度指令阶跃
+                    max_delta = AIM_TURN_MAX_ACCEL * dt
+                    wz = max(prev_wz - max_delta, min(prev_wz + max_delta, raw_wz))
+                    prev_wz = wz
+                    # 带符号积分：正反修正会相互抵消，得到「期望净转角」，便于与实际转角对比
+                    cmd_integral += wz * dt
+                    msg = Twist()
+                    msg.angular.z = wz
+                    self.pub.publish(msg)
+                    rate.sleep()
+            finally:
+                # 统一退出清理：异常、Ctrl-C、超时都必须先发零速，再执行任何可能阻塞的诊断查询
+                self._stop_base()
 
             if rospy.is_shutdown():
                 end_reason = 'shutdown'
@@ -588,6 +607,7 @@ class navigation_demo():
                 end_reason = 'odom_lost'
             verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason = self._turn_exec_report(ang, err, seq0, cmd_integral)
             # 每条动作必须有结束摘要：不可判定也要写明原因，避免「日志安静」被误读为执行正常
+            # 注意：停车已在 finally 完成，这里的 Master 查询带超时，不会推迟停车
             ev = {
                 'stamp_adv': self.odom_stamp_advances - stamp0,
                 'stamp_delta_ms': None if (self.odom_msg_stamp is None or stamp_sec0 is None) else (self.odom_msg_stamp - stamp_sec0) * 1000.0,
@@ -603,7 +623,6 @@ class navigation_demo():
                 rospy.logwarn_throttle(3.0, '[底盘] 转向执行偏差：指令净角 %+.2f 度，/odom 自报净角 %+.2f 度（%+.0f%%，%d 帧），%s' % (
                  cmd_deg, actual_deg, ratio * 100.0, frames, verdict))
 
-            self._stop_base()
             return wz
 
     def _turn_exec_report(self, ang, err, seq0, cmd_integral):
@@ -645,16 +664,18 @@ class navigation_demo():
              actual_deg, cmd_deg)
         else:
             ratio = actual_rad / cmd_rad
-            # 标签只描述「两种估算的差距」，不断言底盘是否执行
-            judge = 'odom_delta_below_cmd_estimate' if ratio < 0.8 else 'odom_delta_consistent_with_cmd'
-            if ratio < 0.3:
-                verdict = '收到 /odom 且其报告的转动（%+.2f 度）明显小于发布端估算（%+.2f 度，%+.0f%%），原因待核实：可能是底盘未执行、里程计失真或 /cmd_vel 被其它节点覆盖，需用 /wheel_odom 与车身实际运动对照' % (
+            # 标签只描述「两种估算的差距」三档：低于 / 带内 / 高于，不断言底盘是否执行
+            if ratio < 0.8:
+                judge = 'odom_delta_below_cmd_estimate'
+                verdict = '收到 /odom 且其报告的转动（%+.2f 度）小于发布端估算（%+.2f 度，%+.0f%%），原因待核实：可能是底盘未执行、里程计失真、指令被其它节点覆盖，或积分口径偏大' % (
                  actual_deg, cmd_deg, ratio * 100.0)
-            elif ratio < 0.8:
-                verdict = '收到 /odom，报告转动为指令估算的 %+.0f%%（%+.2f / %+.2f 度），方向一致但偏低，疑似打滑、限速或负载' % (
-                 ratio * 100.0, actual_deg, cmd_deg)
+            elif ratio > 1.25:
+                judge = 'odom_delta_above_cmd_estimate'
+                verdict = '收到 /odom 且其报告的转动（%+.2f 度）大于发布端估算（%+.2f 度，%+.0f%%），可能是指令被其它节点覆盖、积分口径偏小或里程计偏大，需现场核实' % (
+                 actual_deg, cmd_deg, ratio * 100.0)
             else:
-                verdict = '收到 /odom，报告转动与指令估算基本一致（%+.0f%%，%+.2f / %+.2f 度）；若仍未达容差，更可能是容差过小或超时过短' % (
+                judge = 'odom_delta_within_band'
+                verdict = '收到 /odom，报告转动与指令估算在 0.8~1.25 倍带内（%+.0f%%，%+.2f / %+.2f 度）；若仍未达容差，更可能是容差过小或超时过短' % (
                  ratio * 100.0, actual_deg, cmd_deg)
         return (verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason)
 
