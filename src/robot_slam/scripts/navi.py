@@ -352,6 +352,7 @@ class navigation_demo():
         self.cmd_vel_rx = []             # 最近收到的 /cmd_vel（含本节点自己发布的回环）
         self.cmd_vel_tx = None           # 本节点最后发布的 (时间, 角速度)
         self.wheel_odom_frames = 0       # /wheel_odom 收包计数（话题不存在时恒为 0）
+        self.wheel_yaw = None            # /wheel_odom 航向，用于统计窗口内的实际变化
         self.odom_sub = rospy.Subscriber('/odom', Odometry, self._odom_cb)
         self.cmd_vel_sub = rospy.Subscriber('/cmd_vel', Twist, self._cmd_vel_cb, queue_size=20)
         self.wheel_odom_sub = rospy.Subscriber('/wheel_odom', Odometry, self._wheel_odom_cb)
@@ -414,8 +415,23 @@ class navigation_demo():
 
     def _wheel_odom_cb(self, msg):
         """轮速里程计：与 /odom 交叉校验；话题不存在时计数恒为 0"""
+        q = msg.pose.pose.orientation
+        _, _, yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
+        self.wheel_yaw = yaw
         self.wheel_odom_frames += 1
         return
+
+    @staticmethod
+    def _cmd_vel_publishers():
+        """查询 /cmd_vel 的发布者节点列表；查询失败不影响主流程"""
+        try:
+            code, status, state = rospy.get_master().getSystemState()
+            for topic, nodes in state[0]:
+                if topic == '/cmd_vel':
+                    return (',').join(nodes) if nodes else 'none'
+        except Exception:
+            pass
+        return 'unknown'
 
     def set_startup_phase(self, new_phase, expected=None):
         """启动阶段切换；expected 不为空时校验前置状态，防止旋转未完成就进入识别"""
@@ -508,6 +524,9 @@ class navigation_demo():
             case_snapshot = case
             t_motion = rospy.get_time()
             stamp0 = self.odom_stamp_advances
+            stamp_sec0 = self.odom_msg_stamp
+            wheel_seq0 = self.wheel_odom_frames
+            wheel_yaw0 = self.wheel_yaw
             rospy.loginfo('[MOTION] id=%d action=begin kind=turn case=%d target=%+.2f deg max_speed=%.2f tol=%.2f timeout=%.1f odom=(%.2f, %.2f)' % (
              mid, case_snapshot, math.degrees(ang), max_speed, float(tol_deg), float(timeout),
              self.odom_x if self.odom_x is not None else 0.0,
@@ -533,7 +552,8 @@ class navigation_demo():
                 now = rospy.get_time()
                 err = self._normalize_angle(target - self.odom_yaw)
                 if abs(err) <= tol:
-                    end_reason = 'normal'
+                    # 只表示「按 /odom 判断已进入容差」，不代表车身到位或执行达标
+                    end_reason = 'within_odom_tolerance'
                     break
                 if best is None or abs(err) < best - math.radians(0.05):
                     best = abs(err)
@@ -568,9 +588,16 @@ class navigation_demo():
                 end_reason = 'odom_lost'
             verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason = self._turn_exec_report(ang, err, seq0, cmd_integral)
             # 每条动作必须有结束摘要：不可判定也要写明原因，避免「日志安静」被误读为执行正常
+            ev = {
+                'stamp_adv': self.odom_stamp_advances - stamp0,
+                'stamp_delta_ms': None if (self.odom_msg_stamp is None or stamp_sec0 is None) else (self.odom_msg_stamp - stamp_sec0) * 1000.0,
+                'wheel_frames_win': self.wheel_odom_frames - wheel_seq0,
+                'wheel_deg': None if (self.wheel_yaw is None or wheel_yaw0 is None) else math.degrees(self._normalize_angle(self.wheel_yaw - wheel_yaw0)),
+                'cmd_vel_pubs': self._cmd_vel_publishers(),
+            }
             self._log_motion_end(mid, case_snapshot, t_motion, end_reason, verdict,
                                  cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason,
-                                 wz, stamp0)
+                                 wz, ev)
             # 详细告警仍限频
             if ratio is not None and abs(cmd_deg) >= 3.0 and ratio < 0.5:
                 rospy.logwarn_throttle(3.0, '[底盘] 转向执行偏差：指令净角 %+.2f 度，/odom 自报净角 %+.2f 度（%+.0f%%，%d 帧），%s' % (
@@ -618,7 +645,8 @@ class navigation_demo():
              actual_deg, cmd_deg)
         else:
             ratio = actual_rad / cmd_rad
-            judge = 'exec_low' if ratio < 0.8 else 'exec_ok'
+            # 标签只描述「两种估算的差距」，不断言底盘是否执行
+            judge = 'odom_delta_below_cmd_estimate' if ratio < 0.8 else 'odom_delta_consistent_with_cmd'
             if ratio < 0.3:
                 verdict = '收到 /odom 且其报告的转动（%+.2f 度）明显小于发布端估算（%+.2f 度，%+.0f%%），原因待核实：可能是底盘未执行、里程计失真或 /cmd_vel 被其它节点覆盖，需用 /wheel_odom 与车身实际运动对照' % (
                  actual_deg, cmd_deg, ratio * 100.0)
@@ -646,13 +674,14 @@ class navigation_demo():
         return
 
     def _log_motion_end(self, mid, case_id, t_motion, end_reason, verdict, cmd_deg, actual_deg,
-                        frames, age, ratio, judge, judge_reason, last_wz, stamp0):
+                        frames, age, ratio, judge, judge_reason, last_wz, ev):
         """统一结束摘要：id / case / 时长 / 结束原因 / 判定 + 同窗口独立证据。
 
-        独立证据用于区分「车身没转 / 反馈没跟上 / 存在其它速度指令」：
-          - odom_frames、odom_age_ms：只能证明节点在收包
-          - stamp_adv：header.stamp 推进次数，缓存重发时收包仍在但该值不涨
-          - wheel_frames：/wheel_odom 收包数，与 /odom 交叉校验
+        独立证据全部限定在本次动作的时间窗内：
+          - odom_frames / odom_age_ms：只能证明节点在收包
+          - stamp_adv / stamp_delta_ms：header.stamp 是否推进、推进了多少（缓存重发不会涨）
+          - wheel_frames_win / wheel_deg：/wheel_odom 在窗口内的帧数与航向变化
+          - cmd_vel_pubs：/cmd_vel 的发布者节点列表（判断同窗口是否有其它速度源）
           - cmd_vel_rx：最近一条 /cmd_vel 的实际角速度与到达时间
         """
         dur = rospy.get_time() - t_motion
@@ -662,11 +691,14 @@ class navigation_demo():
         if self.cmd_vel_rx:
             t_rx, lx, ly, az = self.cmd_vel_rx[-1]
             rx_txt = 'wz%+.2f@%.0fms' % (az, (rospy.get_time() - t_rx) * 1000.0)
-        stamp_adv = self.odom_stamp_advances - stamp0
-        rospy.loginfo('[MOTION] id=%d action=end kind=turn case=%d dur=%.2fs end_reason=%s cmd_deg=%+.2f odom_deg=%+.2f ratio=%s judge=%s reason=%s odom_frames=%d odom_age_ms=%s stamp_adv=%d wheel_frames=%d cmd_vel_rx=%s last_wz=%+.2f' % (
+        wheel_deg_txt = 'n/a' if ev.get('wheel_deg') is None else '%+.2f' % ev['wheel_deg']
+        stamp_delta_txt = 'n/a' if ev.get('stamp_delta_ms') is None else '%.0f' % ev['stamp_delta_ms']
+        rospy.loginfo('[MOTION] id=%d action=end kind=turn case=%d dur=%.2fs end_reason=%s cmd_deg=%+.2f odom_deg=%+.2f ratio=%s judge=%s reason=%s odom_frames=%d odom_age_ms=%s stamp_adv=%d stamp_delta_ms=%s wheel_frames_win=%d wheel_deg=%s cmd_vel_pubs=%s cmd_vel_rx=%s last_wz=%+.2f' % (
          mid, case_id, dur, end_reason, cmd_deg, actual_deg, ratio_txt, judge,
          judge_reason if judge_reason is not None else 'none',
-         frames, age_txt, stamp_adv, self.wheel_odom_frames, rx_txt, last_wz))
+         frames, age_txt, ev.get('stamp_adv', 0), stamp_delta_txt,
+         ev.get('wheel_frames_win', 0), wheel_deg_txt,
+         ev.get('cmd_vel_pubs', 'unknown'), rx_txt, last_wz))
         if judge == 'undetermined':
             rospy.loginfo('[MOTION] id=%d 判定说明：本次不可判定（%s），不代表执行正常；%s' % (
              mid, judge_reason, verdict))
