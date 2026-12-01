@@ -346,6 +346,8 @@ class navigation_demo():
         self.odom_x = None
         self.odom_y = None
         # 里程计健康度：帧计数与最近一次更新时间，用于区分「底盘没转」和「里程计断流」
+        # 回调写入与快照读取共用一把锁，避免逐字段读取时被回调插入导致计数错位
+        self._snap_lock = threading.Lock()
         self.odom_frames = 0
         self.odom_last_t = None
         # 独立证据：区分「收包」与「真实数据更新」，并留存同一时段的 /cmd_vel、/wheel_odom
@@ -397,53 +399,80 @@ class navigation_demo():
         """记录 /odom 的当前航向，供启动旋转闭环使用"""
         q = msg.pose.pose.orientation
         _, _, yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-        self.odom_yaw = yaw
-        self.odom_x = msg.pose.pose.position.x
-        self.odom_y = msg.pose.pose.position.y
-        self.odom_frames += 1
-        self.odom_last_t = rospy.get_time()
-        # header.stamp 是否在推进：缓存重发时收包仍在，但时间戳不会前进
+        x = msg.pose.pose.position.x
+        y = msg.pose.pose.position.y
         stamp = msg.header.stamp.to_sec()
-        if self.odom_msg_stamp is None or stamp > self.odom_msg_stamp + 1e-06:
-            self.odom_stamp_advances += 1
-        self.odom_msg_stamp = stamp
+        # 航向、位置、帧计数、收包时刻、stamp 推进必须成组写入：快照逐字段读取时
+        # 若被回调插进来，会出现「帧数与时间戳不是同一时刻」的错位（曾见 stamp_adv > frames）
+        with self._snap_lock:
+            self.odom_yaw = yaw
+            self.odom_x = x
+            self.odom_y = y
+            self.odom_frames += 1
+            self.odom_last_t = rospy.get_time()
+            # header.stamp 是否在推进：缓存重发时收包仍在，但时间戳不会前进
+            if self.odom_msg_stamp is None or stamp > self.odom_msg_stamp + 1e-06:
+                self.odom_stamp_advances += 1
+            self.odom_msg_stamp = stamp
         return
 
     def _cmd_vel_cb(self, msg):
         """记录 /cmd_vel 实际消息（含本节点自己发布的回环），用于判断同窗口有无其它速度源"""
-        self.cmd_vel_rx_total += 1
-        self.cmd_vel_rx.append((rospy.get_time(), msg.linear.x, msg.linear.y, msg.angular.z))
-        if len(self.cmd_vel_rx) > 20:
-            del self.cmd_vel_rx[0]
+        item = (rospy.get_time(), msg.linear.x, msg.linear.y, msg.angular.z)
+        with self._snap_lock:
+            self.cmd_vel_rx_total += 1
+            self.cmd_vel_rx.append(item)
+            if len(self.cmd_vel_rx) > 20:
+                del self.cmd_vel_rx[0]
         return
 
     def _wheel_odom_cb(self, msg):
         """轮速里程计：与 /odom 交叉校验；话题不存在时计数恒为 0"""
         q = msg.pose.pose.orientation
         _, _, yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])
-        self.wheel_yaw = yaw
-        self.wheel_odom_frames += 1
+        with self._snap_lock:
+            self.wheel_yaw = yaw
+            self.wheel_odom_frames += 1
         return
 
     def _odom_snapshot(self):
         """同一时刻抓取两路里程计与 /cmd_vel 计数，作为窗口基准或窗口终点。
 
         分散取值会让计数边界错位（曾出现 stamp_adv > odom_frames）：两个计数若在
-        不同时刻读取，中间插入的回调会只被其中一方计入。因此基准与终点都用本方法。
+        不同时刻读取，中间插入的回调会只被其中一方计入。因此基准与终点都用本方法，
+        并且与各回调共用同一把锁——读取期间不会有回调插进来改计数。
+
+        时间戳放在计数之后取：窗口终点 t 不早于其中任何一个计数，
+        保证 age = t - last_rx_t >= 0，也不会把「晚于窗口终点」的帧算进窗口。
+        cmd_rx_buf 是 /cmd_vel 环形缓冲的拷贝，供窗口内末帧查找，避免回头再读活数据。
         """
-        return {
-            't': rospy.get_time(),
-            'frames': self.odom_frames,
-            'stamp_adv': self.odom_stamp_advances,
-            'stamp': self.odom_msg_stamp,
-            'yaw': self.odom_yaw,
-            'x': self.odom_x,
-            'y': self.odom_y,
-            'last_rx_t': self.odom_last_t,
-            'wheel_frames': self.wheel_odom_frames,
-            'wheel_yaw': self.wheel_yaw,
-            'cmd_rx_total': self.cmd_vel_rx_total,
-        }
+        with self._snap_lock:
+            snap = {
+                'frames': self.odom_frames,
+                'stamp_adv': self.odom_stamp_advances,
+                'stamp': self.odom_msg_stamp,
+                'yaw': self.odom_yaw,
+                'x': self.odom_x,
+                'y': self.odom_y,
+                'last_rx_t': self.odom_last_t,
+                'wheel_frames': self.wheel_odom_frames,
+                'wheel_yaw': self.wheel_yaw,
+                'cmd_rx_total': self.cmd_vel_rx_total,
+                'cmd_rx_buf': tuple(self.cmd_vel_rx),
+            }
+            snap['t'] = rospy.get_time()
+        return snap
+
+    @staticmethod
+    def _rx_age(snap):
+        """快照里 /odom 最后一帧的年龄（秒）；从未收到返回 -1.0。
+
+        快照在锁内「先读计数、后读时间」，正常情况 age >= 0；
+        仿真时钟回跳等异常下可能出现负值，按 0 处理，避免被误判成「从未收到」。
+        """
+        if snap['last_rx_t'] is None:
+            return -1.0
+        return max(0.0, snap['t'] - snap['last_rx_t'])
 
     @staticmethod
     def _cmd_vel_publishers(timeout=0.2):
@@ -562,12 +591,21 @@ class navigation_demo():
             mid = _next_motion_id()
             case_snapshot = case
             # 基准一次性抓取：同一时刻的 odom/wheel/cmd_vel 计数，避免计数边界错位
-            snap0 = self._odom_snapshot()
+            try:
+                snap0 = self._odom_snapshot()
+            except Exception as exc:
+                # 起点快照失败就无法划分控制窗口：不转，并确保底盘是停住的
+                rospy.logerr('[底盘] 转向起点快照失败：%s；放弃本次转向并立即停车' % exc)
+                try:
+                    self._stop_base()
+                except Exception as exc2:
+                    rospy.logwarn('[底盘] 放弃转向时停车被中断：%s' % exc2)
+                return 0.0
             t_motion = snap0['t']
             rospy.loginfo('[MOTION] id=%d action=begin kind=turn case=%d target=%+.2f deg max_speed=%.2f tol=%.2f timeout=%.1f odom=(%.2f, %.2f)' % (
              mid, case_snapshot, math.degrees(ang), max_speed, float(tol_deg), float(timeout),
-             self.odom_x if self.odom_x is not None else 0.0,
-             self.odom_y if self.odom_y is not None else 0.0))
+             snap0['x'] if snap0['x'] is not None else 0.0,
+             snap0['y'] if snap0['y'] is not None else 0.0))
             max_speed = abs(float(max_speed))
             min_speed = abs(float(min_speed))
             if max_speed < min_speed:
@@ -620,24 +658,44 @@ class navigation_demo():
                     rate.sleep()
             finally:
                 # 控制窗口终点：必须在停车前抓快照，否则停车期间的零速与漂移会混入控制统计
-                ctrl = self._odom_snapshot()
-                # 统一退出清理：异常、Ctrl-C、超时都先发零速，再执行任何可能阻塞的诊断查询
-                self._stop_base()
+                ctrl = None
+                try:
+                    ctrl = self._odom_snapshot()
+                except Exception as exc:
+                    # 快照只是统计口径，失败不能连带把停车也跳过去
+                    rospy.logerr('[底盘] 转向终点快照失败：%s；本次窗口统计作废，但仍先停车' % exc)
+                finally:
+                    # 统一退出清理：异常、Ctrl-C、超时、快照失败都先发零速，
+                    # 再执行任何可能阻塞的诊断查询（顺序不可颠倒）
+                    try:
+                        self._stop_base()
+                    except Exception as exc:
+                        # 关停期间 rospy.sleep 会抛 ROSInterruptException；此时零速已至少发过一帧
+                        rospy.logwarn('[底盘] 转向退出停车被中断：%s' % exc)
 
             if rospy.is_shutdown():
                 end_reason = 'shutdown'
             elif self.odom_yaw is None:
                 end_reason = 'odom_lost'
+            if ctrl is None:
+                # 终点快照不可用：保留 begin/end 配对，但明确声明统计作废，不做任何归因
+                rospy.logwarn('[MOTION] id=%d action=end kind=turn case=%d dur=%.2fs '
+                              'end_reason=%s judge=undetermined reason=snapshot_failed '
+                              '（已先行停车；本次不输出窗口统计）' % (
+                               mid, case_snapshot, rospy.get_time() - t_motion, end_reason))
+                return wz
 
             # ---- 控制窗口统计：起点 snap0、终点 ctrl，两端同口径原子快照 ----
             ctrl_actual_rad = ang - err
             ctrl_frames = ctrl['frames'] - snap0['frames']
-            ctrl_age = -1.0 if ctrl['last_rx_t'] is None else ctrl['t'] - ctrl['last_rx_t']
+            ctrl_age = self._rx_age(ctrl)
             verdict, cmd_deg, actual_deg, ratio, judge, judge_reason = self._turn_exec_report(
                 ctrl_actual_rad, ctrl_frames, ctrl_age, cmd_integral)
+            # 窗口末帧必须两端都受约束：[t_motion, ctrl.t]。只取下界会把停车后才到达的
+            # 零速帧（以及别的节点的指令）算进控制窗口，看起来像「停车期间还在发速度」
             ctrl_rx_last = None
-            for item in self.cmd_vel_rx:
-                if item[0] >= t_motion:
+            for item in ctrl['cmd_rx_buf']:
+                if t_motion <= item[0] <= ctrl['t']:
                     ctrl_rx_last = item
             ev = {'ctrl': {
                 't': ctrl['t'],
@@ -655,6 +713,11 @@ class navigation_demo():
             # ---- 停车后观察窗口：单独记录零速回环与传感器残余变化，不并入上面的统计 ----
             rospy.sleep(float(POST_STOP_OBS_SEC))
             post = self._odom_snapshot()
+            # 观察窗口同样按 [ctrl.t, post.t] 取末帧，避免把窗口之后的消息记进来
+            post_rx_last = None
+            for item in post['cmd_rx_buf']:
+                if ctrl['t'] <= item[0] <= post['t']:
+                    post_rx_last = item
             ev['post'] = {
                 'obs_sec': post['t'] - ctrl['t'],
                 'frames': post['frames'] - ctrl['frames'],
@@ -662,7 +725,7 @@ class navigation_demo():
                 'wheel_frames': post['wheel_frames'] - ctrl['wheel_frames'],
                 'wheel_deg': None if (post['wheel_yaw'] is None or ctrl['wheel_yaw'] is None) else math.degrees(self._normalize_angle(post['wheel_yaw'] - ctrl['wheel_yaw'])),
                 'cmd_rx': post['cmd_rx_total'] - ctrl['cmd_rx_total'],
-                'cmd_rx_last': self.cmd_vel_rx[-1] if self.cmd_vel_rx else None,
+                'cmd_rx_last': post_rx_last,
             }
             # Master 注册列表仅作背景信息，带超时且位于停车之后
             ev['cmd_vel_pubs'] = self._cmd_vel_publishers()
@@ -729,9 +792,14 @@ class navigation_demo():
         return (verdict, cmd_deg, actual_deg, ratio, judge, judge_reason)
 
     def _log_turn_stall(self, ang, err, last_wz, elapsed, snap0, cmd_integral):
-        """停摆快照：目标角、指令净角、/odom 自报净角、收包情况、比值与排查顺序"""
-        frames = self.odom_frames - snap0['frames']
-        age = -1.0 if snap0['last_rx_t'] is None else rospy.get_time() - snap0['last_rx_t']
+        """停摆快照：目标角、指令净角、/odom 自报净角、收包情况、比值与排查顺序。
+
+        收包情况必须用「此刻」的原子快照：原先拿窗口起点的 last_rx_t 配当前时刻，
+        age 会把整个窗口时长算进去，于是每次都显得像断流，判定被推向「不可判定」。
+        """
+        cur = self._odom_snapshot()
+        frames = cur['frames'] - snap0['frames']
+        age = self._rx_age(cur)
         verdict, cmd_deg, actual_deg, ratio, judge, judge_reason = self._turn_exec_report(
             ang - err, frames, age, cmd_integral)
         age_txt = '从未收到' if age < 0.0 else '%.0f ms 前' % (age * 1000.0)
@@ -739,8 +807,8 @@ class navigation_demo():
         rospy.logwarn('[底盘] 转向停摆：目标 %+.2f 度｜持续 %.2f s｜最后指令 %.2f rad/s｜指令净角 %+.2f 度｜/odom 自报净角 %+.2f 度｜比值 %s｜收包 %d 帧（最后帧 %s）' % (
          math.degrees(ang), elapsed, last_wz, cmd_deg, actual_deg, ratio_txt, frames, age_txt))
         rospy.logwarn('[底盘] 发生位置：odom=(%.2f, %.2f)｜阶段 case=%d（0=靶1, 1=靶2, 2=靶3, 3=收尾）' % (
-         self.odom_x if self.odom_x is not None else 0.0,
-         self.odom_y if self.odom_y is not None else 0.0, case))
+         cur['x'] if cur['x'] is not None else 0.0,
+         cur['y'] if cur['y'] is not None else 0.0, case))
         rospy.logwarn('[底盘] 判定：%s' % verdict)
         rospy.logwarn('[底盘] 说明：本条日志只能缩小范围，不能单独区分「底盘没转 / 里程计失真 / 速度指令被覆盖」，需结合 /wheel_odom 与车身实际运动')
         rospy.logwarn('[底盘] 排查顺序：① rostopic hz /odom 看收包是否连续；② rostopic info /cmd_vel 确认除 move_base 外没有其它发布者；③ 若存在 /wheel_odom，对比 /wheel_odom 与 /odom；④ 断开发射机构后单独下发转向，同步记录车身实际转角')
