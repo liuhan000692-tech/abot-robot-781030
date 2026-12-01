@@ -177,6 +177,30 @@ STAGE_TARGET3_ALIGN = 'target3_align'
 AIM_LOG_PERIOD = 0.5
 _aim_log_time = {}
 _aim_last_decision = {}
+# 动作编号：begin 与 end 共用同一个 id，便于把一次转向的起止日志配对
+_motion_seq = 0
+
+
+def _next_motion_id():
+    global _motion_seq
+    _motion_seq += 1
+    return _motion_seq
+
+
+def _git_revision():
+    """读取源码仓库的 Git 短提交号，用于把真机日志与代码版本对上。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.abspath(os.path.join(here, '..', '..', '..'))
+    try:
+        out = subprocess.check_output(['git', '-C', repo, 'rev-parse', '--short', 'HEAD'],
+                                      stderr=subprocess.STDOUT)
+        return out.strip()
+    except Exception:
+        try:
+            with open(os.path.join(repo, '.git', 'refs', 'heads', 'main')) as fp:
+                return fp.read().strip()[:7]
+        except Exception:
+            return 'unknown'
 
 def _aim_field(name, value):
     """统一字段格式：浮点 %+.3f，整数 %+d，其余按字符串，保证可解析"""
@@ -322,7 +346,15 @@ class navigation_demo():
         # 里程计健康度：帧计数与最近一次更新时间，用于区分「底盘没转」和「里程计断流」
         self.odom_frames = 0
         self.odom_last_t = None
+        # 独立证据：区分「收包」与「真实数据更新」，并留存同一时段的 /cmd_vel、/wheel_odom
+        self.odom_msg_stamp = None       # /odom header.stamp（秒），判断是否为推进中的新数据
+        self.odom_stamp_advances = 0     # header.stamp 推进次数（缓存重发时不会增加）
+        self.cmd_vel_rx = []             # 最近收到的 /cmd_vel（含本节点自己发布的回环）
+        self.cmd_vel_tx = None           # 本节点最后发布的 (时间, 角速度)
+        self.wheel_odom_frames = 0       # /wheel_odom 收包计数（话题不存在时恒为 0）
         self.odom_sub = rospy.Subscriber('/odom', Odometry, self._odom_cb)
+        self.cmd_vel_sub = rospy.Subscriber('/cmd_vel', Twist, self._cmd_vel_cb, queue_size=20)
+        self.wheel_odom_sub = rospy.Subscriber('/wheel_odom', Odometry, self._wheel_odom_cb)
         rospy.set_param('/startup_phase', self.startup_phase)
         self.set_pose_pub = rospy.Publisher('/initialpose', PoseWithCovarianceStamped, queue_size=5)
         self.arrive_pub = rospy.Publisher('/voiceWords', String, queue_size=10)
@@ -366,6 +398,23 @@ class navigation_demo():
         self.odom_y = msg.pose.pose.position.y
         self.odom_frames += 1
         self.odom_last_t = rospy.get_time()
+        # header.stamp 是否在推进：缓存重发时收包仍在，但时间戳不会前进
+        stamp = msg.header.stamp.to_sec()
+        if self.odom_msg_stamp is None or stamp > self.odom_msg_stamp + 1e-06:
+            self.odom_stamp_advances += 1
+        self.odom_msg_stamp = stamp
+        return
+
+    def _cmd_vel_cb(self, msg):
+        """记录 /cmd_vel 实际消息（含本节点自己发布的回环），用于判断同窗口有无其它速度源"""
+        self.cmd_vel_rx.append((rospy.get_time(), msg.linear.x, msg.linear.y, msg.angular.z))
+        if len(self.cmd_vel_rx) > 6:
+            del self.cmd_vel_rx[0]
+        return
+
+    def _wheel_odom_cb(self, msg):
+        """轮速里程计：与 /odom 交叉校验；话题不存在时计数恒为 0"""
+        self.wheel_odom_frames += 1
         return
 
     def set_startup_phase(self, new_phase, expected=None):
@@ -437,10 +486,16 @@ class navigation_demo():
         if self.odom_yaw is None:
             # /odom 无航向数据时退回定时脉冲转向，保证车仍能转动，
             # 而不是直接放弃（否则 wz=0，车不动，永远对准不了、开不了炮）。
-            # 原先这条提前返回完全静默，导致「从未收到 /odom」与「运行中收包变少」无法区分，这里补留痕。
-            rospy.logwarn_throttle(5.0, '[底盘] 无 /odom 航向，转向退化为定时脉冲（无法闭环）：累计收到 %d 帧，请检查里程计节点与话题名；此路径下的停摆只能判为「不可判定」' % self.odom_frames)
-            return self._pulse_turn(ang_rad, speed=AIM_FINE_TUNE_MIN_WZ,
-                                    max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME)
+            # 这条路径同样要产出成对的 begin/end 摘要，否则日志会「安静得可疑」。
+            mid = _next_motion_id()
+            t_motion = rospy.get_time()
+            rospy.logwarn_throttle(5.0, '[MOTION] id=%d action=begin kind=pulse case=%d target=%+.2f deg（无 /odom，开环脉冲，累计 %d 帧）' % (
+             mid, case, math.degrees(float(ang_rad)), self.odom_frames))
+            wz = self._pulse_turn(ang_rad, speed=AIM_FINE_TUNE_MIN_WZ,
+                                  max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME)
+            rospy.logwarn_throttle(5.0, '[MOTION] id=%d action=end kind=pulse case=%d dur=%.2fs end_reason=odom_missing judge=undetermined reason=no_odom cmd_deg=%+.2f odom_frames=%d wheel_frames=%d' % (
+             mid, case, rospy.get_time() - t_motion, math.degrees(float(ang_rad)), self.odom_frames, self.wheel_odom_frames))
+            return wz
         else:
             limit = math.radians(abs(float(max_deg)))
             ang = max(-limit, min(limit, float(ang_rad)))
@@ -448,12 +503,15 @@ class navigation_demo():
                 return 0.0
             target = self._normalize_angle(self.odom_yaw + ang)
             tol = math.radians(abs(float(tol_deg)))
-            # 大角度转向留痕（微调不打印，避免刷屏），便于事后按点位/阶段定位问题
-            if abs(math.degrees(ang)) >= 5.0:
-                rospy.loginfo('[底盘] 转向开始：目标 %.2f 度｜当前 %.2f 度｜阶段 case=%d｜odom=(%.2f, %.2f)' % (
-                 math.degrees(ang), math.degrees(self.odom_yaw), case,
-                 self.odom_x if self.odom_x is not None else 0.0,
-                 self.odom_y if self.odom_y is not None else 0.0))
+            # 动作开始：与 end 摘要共用同一 id；所有转向（含微小修正）都留一条，保证有起有止
+            mid = _next_motion_id()
+            case_snapshot = case
+            t_motion = rospy.get_time()
+            stamp0 = self.odom_stamp_advances
+            rospy.loginfo('[MOTION] id=%d action=begin kind=turn case=%d target=%+.2f deg max_speed=%.2f tol=%.2f timeout=%.1f odom=(%.2f, %.2f)' % (
+             mid, case_snapshot, math.degrees(ang), max_speed, float(tol_deg), float(timeout),
+             self.odom_x if self.odom_x is not None else 0.0,
+             self.odom_y if self.odom_y is not None else 0.0))
             max_speed = abs(float(max_speed))
             min_speed = abs(float(min_speed))
             if max_speed < min_speed:
@@ -470,16 +528,19 @@ class navigation_demo():
             prev_wz = 0.0
             seq0 = self.odom_frames
             cmd_integral = 0.0
+            end_reason = 'timeout'
             while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
                 now = rospy.get_time()
                 err = self._normalize_angle(target - self.odom_yaw)
                 if abs(err) <= tol:
+                    end_reason = 'normal'
                     break
                 if best is None or abs(err) < best - math.radians(0.05):
                     best = abs(err)
                     best_t = now
                 elif now - t_start > AIM_TURN_START_GRACE and now - best_t > AIM_TURN_STALL_TIME:
                     self._log_turn_stall(ang, err, wz, now - t_start, seq0, cmd_integral)
+                    end_reason = 'stall'
                     break
                 # P + D：微分项抑制接近容差时的过冲（原纯 P 在 ±0.4 rad/s 硬切处反复震荡）
                 dt = max(now - prev_t, 1e-3)
@@ -501,8 +562,16 @@ class navigation_demo():
                 self.pub.publish(msg)
                 rate.sleep()
 
-            # 未触发停摆但比值明显偏低时也留痕（限频）；ratio 为 None 表示不可判定，不报警
-            verdict, cmd_deg, actual_deg, frames, age, ratio = self._turn_exec_report(ang, err, seq0, cmd_integral)
+            if rospy.is_shutdown():
+                end_reason = 'shutdown'
+            elif self.odom_yaw is None:
+                end_reason = 'odom_lost'
+            verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason = self._turn_exec_report(ang, err, seq0, cmd_integral)
+            # 每条动作必须有结束摘要：不可判定也要写明原因，避免「日志安静」被误读为执行正常
+            self._log_motion_end(mid, case_snapshot, t_motion, end_reason, verdict,
+                                 cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason,
+                                 wz, stamp0)
+            # 详细告警仍限频
             if ratio is not None and abs(cmd_deg) >= 3.0 and ratio < 0.5:
                 rospy.logwarn_throttle(3.0, '[底盘] 转向执行偏差：指令净角 %+.2f 度，/odom 自报净角 %+.2f 度（%+.0f%%，%d 帧），%s' % (
                  cmd_deg, actual_deg, ratio * 100.0, frames, verdict))
@@ -534,16 +603,22 @@ class navigation_demo():
         cmd_deg = math.degrees(cmd_rad)
         actual_deg = math.degrees(actual_rad)
         ratio = None
+        judge = 'undetermined'
+        judge_reason = None
         if abs(cmd_deg) < 0.5:
+            judge_reason = 'cmd_too_small'
             verdict = '不可判定：本次指令净角仅 %+.2f 度，样本太小（多为原地微调或正反修正相互抵消）' % cmd_deg
         elif frames < 3 or age < 0.0 or age > 0.3:
+            judge_reason = 'few_frames'
             verdict = '不可判定：本次仅收到 %d 帧 /odom（最后帧 %s），样本不足或收包中断；有帧也只证明节点在收包，不能证明车身转动' % (
              frames, age_txt)
         elif actual_rad * cmd_rad <= 0.0:
+            judge_reason = 'direction_mismatch'
             verdict = '不可判定：/odom 报告的转动方向（%+.2f 度）与指令方向（%+.2f 度）不一致，疑似里程计失真或底盘反向，需现场核实' % (
              actual_deg, cmd_deg)
         else:
             ratio = actual_rad / cmd_rad
+            judge = 'exec_low' if ratio < 0.8 else 'exec_ok'
             if ratio < 0.3:
                 verdict = '收到 /odom 且其报告的转动（%+.2f 度）明显小于发布端估算（%+.2f 度，%+.0f%%），原因待核实：可能是底盘未执行、里程计失真或 /cmd_vel 被其它节点覆盖，需用 /wheel_odom 与车身实际运动对照' % (
                  actual_deg, cmd_deg, ratio * 100.0)
@@ -553,11 +628,11 @@ class navigation_demo():
             else:
                 verdict = '收到 /odom，报告转动与指令估算基本一致（%+.0f%%，%+.2f / %+.2f 度）；若仍未达容差，更可能是容差过小或超时过短' % (
                  ratio * 100.0, actual_deg, cmd_deg)
-        return (verdict, cmd_deg, actual_deg, frames, age, ratio)
+        return (verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason)
 
     def _log_turn_stall(self, ang, err, last_wz, elapsed, seq0, cmd_integral):
         """停摆快照：目标角、指令净角、/odom 自报净角、收包情况、比值与排查顺序"""
-        verdict, cmd_deg, actual_deg, frames, age, ratio = self._turn_exec_report(ang, err, seq0, cmd_integral)
+        verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason = self._turn_exec_report(ang, err, seq0, cmd_integral)
         age_txt = '从未收到' if age < 0.0 else '%.0f ms 前' % (age * 1000.0)
         ratio_txt = '不可判定' if ratio is None else '%+.0f%%' % (ratio * 100.0)
         rospy.logwarn('[底盘] 转向停摆：目标 %+.2f 度｜持续 %.2f s｜最后指令 %.2f rad/s｜指令净角 %+.2f 度｜/odom 自报净角 %+.2f 度｜比值 %s｜收包 %d 帧（最后帧 %s）' % (
@@ -568,6 +643,33 @@ class navigation_demo():
         rospy.logwarn('[底盘] 判定：%s' % verdict)
         rospy.logwarn('[底盘] 说明：本条日志只能缩小范围，不能单独区分「底盘没转 / 里程计失真 / 速度指令被覆盖」，需结合 /wheel_odom 与车身实际运动')
         rospy.logwarn('[底盘] 排查顺序：① rostopic hz /odom 看收包是否连续；② rostopic info /cmd_vel 确认除 move_base 外没有其它发布者；③ 若存在 /wheel_odom，对比 /wheel_odom 与 /odom；④ 断开发射机构后单独下发转向，同步记录车身实际转角')
+        return
+
+    def _log_motion_end(self, mid, case_id, t_motion, end_reason, verdict, cmd_deg, actual_deg,
+                        frames, age, ratio, judge, judge_reason, last_wz, stamp0):
+        """统一结束摘要：id / case / 时长 / 结束原因 / 判定 + 同窗口独立证据。
+
+        独立证据用于区分「车身没转 / 反馈没跟上 / 存在其它速度指令」：
+          - odom_frames、odom_age_ms：只能证明节点在收包
+          - stamp_adv：header.stamp 推进次数，缓存重发时收包仍在但该值不涨
+          - wheel_frames：/wheel_odom 收包数，与 /odom 交叉校验
+          - cmd_vel_rx：最近一条 /cmd_vel 的实际角速度与到达时间
+        """
+        dur = rospy.get_time() - t_motion
+        age_txt = 'n/a' if age < 0.0 else '%.0f' % (age * 1000.0)
+        ratio_txt = 'n/a' if ratio is None else '%+.0f%%' % (ratio * 100.0)
+        rx_txt = 'none'
+        if self.cmd_vel_rx:
+            t_rx, lx, ly, az = self.cmd_vel_rx[-1]
+            rx_txt = 'wz%+.2f@%.0fms' % (az, (rospy.get_time() - t_rx) * 1000.0)
+        stamp_adv = self.odom_stamp_advances - stamp0
+        rospy.loginfo('[MOTION] id=%d action=end kind=turn case=%d dur=%.2fs end_reason=%s cmd_deg=%+.2f odom_deg=%+.2f ratio=%s judge=%s reason=%s odom_frames=%d odom_age_ms=%s stamp_adv=%d wheel_frames=%d cmd_vel_rx=%s last_wz=%+.2f' % (
+         mid, case_id, dur, end_reason, cmd_deg, actual_deg, ratio_txt, judge,
+         judge_reason if judge_reason is not None else 'none',
+         frames, age_txt, stamp_adv, self.wheel_odom_frames, rx_txt, last_wz))
+        if judge == 'undetermined':
+            rospy.loginfo('[MOTION] id=%d 判定说明：本次不可判定（%s），不代表执行正常；%s' % (
+             mid, judge_reason, verdict))
         return
 
     def _turn_odom_px(self, err_px, **kwargs):
@@ -1330,6 +1432,8 @@ class navigation_demo():
 
 if __name__ == '__main__':
     rospy.init_node('navigation_demo', anonymous=True)
+    # 会话开头打印源码版本，便于把真机日志与仓库提交对上
+    rospy.loginfo('[会话] navi.py 版本 %s（Git 提交）' % _git_revision())
     goalListX = rospy.get_param('~goalListX', '2.0, 2.0,2.0')
     goalListY = rospy.get_param('~goalListY', '2.0, 4.0,2.0')
     goalListYaw = rospy.get_param('~goalListYaw', '0, 90.0,2.0')
