@@ -139,6 +139,8 @@ AIM_TURN_STALL_TIME = 0.5
 AIM_TURN_P_GAIN = 2.5
 AIM_TURN_D_GAIN = 0.10
 AIM_TURN_MAX_ACCEL = 3.0
+# 停车后观察窗口：只用于记录停车后的零速回环与传感器变化，绝不并入控制窗口统计
+POST_STOP_OBS_SEC = 0.3
 AR_AIM_TURN_RATE_HZ = 40.0
 AR_AIM_TURN_TOL_DEG = 0.4
 AIM_FINE_TUNE_MAX_STALL = 6
@@ -350,6 +352,7 @@ class navigation_demo():
         self.odom_msg_stamp = None       # /odom header.stamp（秒），判断是否为推进中的新数据
         self.odom_stamp_advances = 0     # header.stamp 推进次数（缓存重发时不会增加）
         self.cmd_vel_rx = []             # 最近收到的 /cmd_vel（含本节点自己发布的回环）
+        self.cmd_vel_rx_total = 0        # 累计收到的 /cmd_vel 帧数（用于窗口内计数）
         self.cmd_vel_tx = None           # 本节点最后发布的 (时间, 角速度)
         self.wheel_odom_frames = 0       # /wheel_odom 收包计数（话题不存在时恒为 0）
         self.wheel_yaw = None            # /wheel_odom 航向，用于统计窗口内的实际变化
@@ -408,8 +411,9 @@ class navigation_demo():
 
     def _cmd_vel_cb(self, msg):
         """记录 /cmd_vel 实际消息（含本节点自己发布的回环），用于判断同窗口有无其它速度源"""
+        self.cmd_vel_rx_total += 1
         self.cmd_vel_rx.append((rospy.get_time(), msg.linear.x, msg.linear.y, msg.angular.z))
-        if len(self.cmd_vel_rx) > 6:
+        if len(self.cmd_vel_rx) > 20:
             del self.cmd_vel_rx[0]
         return
 
@@ -420,6 +424,26 @@ class navigation_demo():
         self.wheel_yaw = yaw
         self.wheel_odom_frames += 1
         return
+
+    def _odom_snapshot(self):
+        """同一时刻抓取两路里程计与 /cmd_vel 计数，作为窗口基准或窗口终点。
+
+        分散取值会让计数边界错位（曾出现 stamp_adv > odom_frames）：两个计数若在
+        不同时刻读取，中间插入的回调会只被其中一方计入。因此基准与终点都用本方法。
+        """
+        return {
+            't': rospy.get_time(),
+            'frames': self.odom_frames,
+            'stamp_adv': self.odom_stamp_advances,
+            'stamp': self.odom_msg_stamp,
+            'yaw': self.odom_yaw,
+            'x': self.odom_x,
+            'y': self.odom_y,
+            'last_rx_t': self.odom_last_t,
+            'wheel_frames': self.wheel_odom_frames,
+            'wheel_yaw': self.wheel_yaw,
+            'cmd_rx_total': self.cmd_vel_rx_total,
+        }
 
     @staticmethod
     def _cmd_vel_publishers(timeout=0.2):
@@ -537,11 +561,9 @@ class navigation_demo():
             # 动作开始：与 end 摘要共用同一 id；所有转向（含微小修正）都留一条，保证有起有止
             mid = _next_motion_id()
             case_snapshot = case
-            t_motion = rospy.get_time()
-            stamp0 = self.odom_stamp_advances
-            stamp_sec0 = self.odom_msg_stamp
-            wheel_seq0 = self.wheel_odom_frames
-            wheel_yaw0 = self.wheel_yaw
+            # 基准一次性抓取：同一时刻的 odom/wheel/cmd_vel 计数，避免计数边界错位
+            snap0 = self._odom_snapshot()
+            t_motion = snap0['t']
             rospy.loginfo('[MOTION] id=%d action=begin kind=turn case=%d target=%+.2f deg max_speed=%.2f tol=%.2f timeout=%.1f odom=(%.2f, %.2f)' % (
              mid, case_snapshot, math.degrees(ang), max_speed, float(tol_deg), float(timeout),
              self.odom_x if self.odom_x is not None else 0.0,
@@ -560,7 +582,6 @@ class navigation_demo():
             prev_err = None
             prev_t = t_start
             prev_wz = 0.0
-            seq0 = self.odom_frames
             cmd_integral = 0.0
             end_reason = 'timeout'
             try:
@@ -575,7 +596,7 @@ class navigation_demo():
                         best = abs(err)
                         best_t = now
                     elif now - t_start > AIM_TURN_START_GRACE and now - best_t > AIM_TURN_STALL_TIME:
-                        self._log_turn_stall(ang, err, wz, now - t_start, seq0, cmd_integral)
+                        self._log_turn_stall(ang, err, wz, now - t_start, snap0, cmd_integral)
                         end_reason = 'stall'
                         break
                     # P + D：微分项抑制接近容差时的过冲（原纯 P 在 ±0.4 rad/s 硬切处反复震荡）
@@ -598,34 +619,64 @@ class navigation_demo():
                     self.pub.publish(msg)
                     rate.sleep()
             finally:
-                # 统一退出清理：异常、Ctrl-C、超时都必须先发零速，再执行任何可能阻塞的诊断查询
+                # 控制窗口终点：必须在停车前抓快照，否则停车期间的零速与漂移会混入控制统计
+                ctrl = self._odom_snapshot()
+                # 统一退出清理：异常、Ctrl-C、超时都先发零速，再执行任何可能阻塞的诊断查询
                 self._stop_base()
 
             if rospy.is_shutdown():
                 end_reason = 'shutdown'
             elif self.odom_yaw is None:
                 end_reason = 'odom_lost'
-            verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason = self._turn_exec_report(ang, err, seq0, cmd_integral)
-            # 每条动作必须有结束摘要：不可判定也要写明原因，避免「日志安静」被误读为执行正常
-            # 注意：停车已在 finally 完成，这里的 Master 查询带超时，不会推迟停车
-            ev = {
-                'stamp_adv': self.odom_stamp_advances - stamp0,
-                'stamp_delta_ms': None if (self.odom_msg_stamp is None or stamp_sec0 is None) else (self.odom_msg_stamp - stamp_sec0) * 1000.0,
-                'wheel_frames_win': self.wheel_odom_frames - wheel_seq0,
-                'wheel_deg': None if (self.wheel_yaw is None or wheel_yaw0 is None) else math.degrees(self._normalize_angle(self.wheel_yaw - wheel_yaw0)),
-                'cmd_vel_pubs': self._cmd_vel_publishers(),
+
+            # ---- 控制窗口统计：起点 snap0、终点 ctrl，两端同口径原子快照 ----
+            ctrl_actual_rad = ang - err
+            ctrl_frames = ctrl['frames'] - snap0['frames']
+            ctrl_age = -1.0 if ctrl['last_rx_t'] is None else ctrl['t'] - ctrl['last_rx_t']
+            verdict, cmd_deg, actual_deg, ratio, judge, judge_reason = self._turn_exec_report(
+                ctrl_actual_rad, ctrl_frames, ctrl_age, cmd_integral)
+            ctrl_rx_last = None
+            for item in self.cmd_vel_rx:
+                if item[0] >= t_motion:
+                    ctrl_rx_last = item
+            ev = {'ctrl': {
+                't': ctrl['t'],
+                'frames': ctrl_frames,
+                'age': ctrl_age,
+                'odom_deg': math.degrees(ctrl_actual_rad),
+                'wheel_frames': ctrl['wheel_frames'] - snap0['wheel_frames'],
+                'wheel_deg': None if (ctrl['wheel_yaw'] is None or snap0['wheel_yaw'] is None) else math.degrees(self._normalize_angle(ctrl['wheel_yaw'] - snap0['wheel_yaw'])),
+                'stamp_adv': ctrl['stamp_adv'] - snap0['stamp_adv'],
+                'stamp_delta_ms': None if (ctrl['stamp'] is None or snap0['stamp'] is None) else (ctrl['stamp'] - snap0['stamp']) * 1000.0,
+                'cmd_rx': ctrl['cmd_rx_total'] - snap0['cmd_rx_total'],
+                'cmd_rx_last': ctrl_rx_last,
+            }}
+
+            # ---- 停车后观察窗口：单独记录零速回环与传感器残余变化，不并入上面的统计 ----
+            rospy.sleep(float(POST_STOP_OBS_SEC))
+            post = self._odom_snapshot()
+            ev['post'] = {
+                'obs_sec': post['t'] - ctrl['t'],
+                'frames': post['frames'] - ctrl['frames'],
+                'odom_deg': None if (post['yaw'] is None or ctrl['yaw'] is None) else math.degrees(self._normalize_angle(post['yaw'] - ctrl['yaw'])),
+                'wheel_frames': post['wheel_frames'] - ctrl['wheel_frames'],
+                'wheel_deg': None if (post['wheel_yaw'] is None or ctrl['wheel_yaw'] is None) else math.degrees(self._normalize_angle(post['wheel_yaw'] - ctrl['wheel_yaw'])),
+                'cmd_rx': post['cmd_rx_total'] - ctrl['cmd_rx_total'],
+                'cmd_rx_last': self.cmd_vel_rx[-1] if self.cmd_vel_rx else None,
             }
+            # Master 注册列表仅作背景信息，带超时且位于停车之后
+            ev['cmd_vel_pubs'] = self._cmd_vel_publishers()
+
             self._log_motion_end(mid, case_snapshot, t_motion, end_reason, verdict,
-                                 cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason,
-                                 wz, ev)
+                                 cmd_deg, actual_deg, ratio, judge, judge_reason, wz, ev)
             # 详细告警仍限频
             if ratio is not None and abs(cmd_deg) >= 3.0 and ratio < 0.5:
                 rospy.logwarn_throttle(3.0, '[底盘] 转向执行偏差：指令净角 %+.2f 度，/odom 自报净角 %+.2f 度（%+.0f%%，%d 帧），%s' % (
-                 cmd_deg, actual_deg, ratio * 100.0, frames, verdict))
+                 cmd_deg, actual_deg, ratio * 100.0, ctrl_frames, verdict))
 
             return wz
 
-    def _turn_exec_report(self, ang, err, seq0, cmd_integral):
+    def _turn_exec_report(self, actual_rad, frames, age, cmd_integral):
         """汇总一次转向的「可观测证据」，不做超出证据的归因。
 
         能确认的只有三件事：
@@ -639,12 +690,10 @@ class navigation_demo():
         仍需 /wheel_odom 与车身实际运动对照。方向相反或指令过小时一律判为不可判定，
         避免用绝对值比值把「反向同幅」误判成执行正常。
 
-        返回 (verdict, cmd_deg, actual_deg, frames, age, ratio)；ratio 为 None 表示不可判定。
+        返回 (verdict, cmd_deg, actual_deg, ratio, judge, judge_reason)；ratio 为 None 表示不可判定。
+        actual_rad / frames / age 必须由调用方按「控制窗口」算好后传入，不能在这里现取全局值。
         """
-        actual_rad = ang - err
         cmd_rad = cmd_integral
-        frames = self.odom_frames - seq0
-        age = -1.0 if self.odom_last_t is None else rospy.get_time() - self.odom_last_t
         age_txt = '从未收到' if age < 0.0 else '%.0f ms 前' % (age * 1000.0)
         cmd_deg = math.degrees(cmd_rad)
         actual_deg = math.degrees(actual_rad)
@@ -677,11 +726,14 @@ class navigation_demo():
                 judge = 'odom_delta_within_band'
                 verdict = '收到 /odom，报告转动与指令估算在 0.8~1.25 倍带内（%+.0f%%，%+.2f / %+.2f 度）；若仍未达容差，更可能是容差过小或超时过短' % (
                  ratio * 100.0, actual_deg, cmd_deg)
-        return (verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason)
+        return (verdict, cmd_deg, actual_deg, ratio, judge, judge_reason)
 
-    def _log_turn_stall(self, ang, err, last_wz, elapsed, seq0, cmd_integral):
+    def _log_turn_stall(self, ang, err, last_wz, elapsed, snap0, cmd_integral):
         """停摆快照：目标角、指令净角、/odom 自报净角、收包情况、比值与排查顺序"""
-        verdict, cmd_deg, actual_deg, frames, age, ratio, judge, judge_reason = self._turn_exec_report(ang, err, seq0, cmd_integral)
+        frames = self.odom_frames - snap0['frames']
+        age = -1.0 if snap0['last_rx_t'] is None else rospy.get_time() - snap0['last_rx_t']
+        verdict, cmd_deg, actual_deg, ratio, judge, judge_reason = self._turn_exec_report(
+            ang - err, frames, age, cmd_integral)
         age_txt = '从未收到' if age < 0.0 else '%.0f ms 前' % (age * 1000.0)
         ratio_txt = '不可判定' if ratio is None else '%+.0f%%' % (ratio * 100.0)
         rospy.logwarn('[底盘] 转向停摆：目标 %+.2f 度｜持续 %.2f s｜最后指令 %.2f rad/s｜指令净角 %+.2f 度｜/odom 自报净角 %+.2f 度｜比值 %s｜收包 %d 帧（最后帧 %s）' % (
@@ -695,31 +747,38 @@ class navigation_demo():
         return
 
     def _log_motion_end(self, mid, case_id, t_motion, end_reason, verdict, cmd_deg, actual_deg,
-                        frames, age, ratio, judge, judge_reason, last_wz, ev):
-        """统一结束摘要：id / case / 时长 / 结束原因 / 判定 + 同窗口独立证据。
+                        ratio, judge, judge_reason, last_wz, ev):
+        """两段式结束摘要：控制窗口与停车后观察窗口分开记录，绝不混用。
 
-        独立证据全部限定在本次动作的时间窗内：
-          - odom_frames / odom_age_ms：只能证明节点在收包
-          - stamp_adv / stamp_delta_ms：header.stamp 是否推进、推进了多少（缓存重发不会涨）
-          - wheel_frames_win / wheel_deg：/wheel_odom 在窗口内的帧数与航向变化
-          - cmd_vel_pubs：/cmd_vel 的发布者节点列表（判断同窗口是否有其它速度源）
-          - cmd_vel_rx：最近一条 /cmd_vel 的实际角速度与到达时间
+        控制窗口（snap0 → ctrl，停车之前）：
+          指令积分、两路里程计净变化、收包帧数、header.stamp 推进、窗口内 /cmd_vel 实收与末帧。
+        停车后窗口（ctrl → post）：
+          零速回环与传感器残余变化，只描述停车后的状态，不参与执行判定。
+        cmd_vel_pubs 是「查询时刻已注册的发布者」，仅作背景信息，不等于逐条消息来源。
         """
-        dur = rospy.get_time() - t_motion
-        age_txt = 'n/a' if age < 0.0 else '%.0f' % (age * 1000.0)
+        c = ev['ctrl']
+        p = ev['post']
+        dur = c['t'] - t_motion
         ratio_txt = 'n/a' if ratio is None else '%+.0f%%' % (ratio * 100.0)
-        rx_txt = 'none'
-        if self.cmd_vel_rx:
-            t_rx, lx, ly, az = self.cmd_vel_rx[-1]
-            rx_txt = 'wz%+.2f@%.0fms' % (az, (rospy.get_time() - t_rx) * 1000.0)
-        wheel_deg_txt = 'n/a' if ev.get('wheel_deg') is None else '%+.2f' % ev['wheel_deg']
-        stamp_delta_txt = 'n/a' if ev.get('stamp_delta_ms') is None else '%.0f' % ev['stamp_delta_ms']
-        rospy.loginfo('[MOTION] id=%d action=end kind=turn case=%d dur=%.2fs end_reason=%s cmd_deg=%+.2f odom_deg=%+.2f ratio=%s judge=%s reason=%s odom_frames=%d odom_age_ms=%s stamp_adv=%d stamp_delta_ms=%s wheel_frames_win=%d wheel_deg=%s cmd_vel_pubs=%s cmd_vel_rx=%s last_wz=%+.2f' % (
-         mid, case_id, dur, end_reason, cmd_deg, actual_deg, ratio_txt, judge,
-         judge_reason if judge_reason is not None else 'none',
-         frames, age_txt, ev.get('stamp_adv', 0), stamp_delta_txt,
-         ev.get('wheel_frames_win', 0), wheel_deg_txt,
-         ev.get('cmd_vel_pubs', 'unknown'), rx_txt, last_wz))
+        rx = c['cmd_rx_last']
+        rx_txt = 'none' if rx is None else 'wz%+.2f@%.0fms' % (rx[3], (c['t'] - rx[0]) * 1000.0)
+        rospy.loginfo('[MOTION] id=%d action=end kind=turn case=%d dur=%.2fs end_reason=%s '
+                      'ctrl[cmd_deg=%+.2f odom_deg=%+.2f wheel_deg=%s ratio=%s judge=%s reason=%s] '
+                      'ctrl[odom_frames=%d odom_age_ms=%s wheel_frames=%d stamp_adv=%d stamp_delta_ms=%s] '
+                      'ctrl[cmd_rx=%d cmd_rx_last=%s last_tx=%+.2f pubs=%s]' % (
+         mid, case_id, dur, end_reason, cmd_deg, actual_deg,
+         'n/a' if c['wheel_deg'] is None else '%+.2f' % c['wheel_deg'],
+         ratio_txt, judge, judge_reason if judge_reason is not None else 'none',
+         c['frames'], 'n/a' if c['age'] < 0.0 else '%.0f' % (c['age'] * 1000.0),
+         c['wheel_frames'], c['stamp_adv'],
+         'n/a' if c['stamp_delta_ms'] is None else '%.0f' % c['stamp_delta_ms'],
+         c['cmd_rx'], rx_txt, last_wz, ev.get('cmd_vel_pubs', 'unknown')))
+        rospy.loginfo('[MOTION] id=%d post_stop obs=%.2fs odom_deg=%s wheel_deg=%s odom_frames=%d wheel_frames=%d cmd_rx=%d cmd_rx_last=%s（零速回环，仅说明停车后状态）' % (
+         mid, p['obs_sec'],
+         'n/a' if p['odom_deg'] is None else '%+.2f' % p['odom_deg'],
+         'n/a' if p['wheel_deg'] is None else '%+.2f' % p['wheel_deg'],
+         p['frames'], p['wheel_frames'], p['cmd_rx'],
+         'none' if p['cmd_rx_last'] is None else 'wz%+.2f' % p['cmd_rx_last'][3]))
         if judge == 'undetermined':
             rospy.loginfo('[MOTION] id=%d 判定说明：本次不可判定（%s），不代表执行正常；%s' % (
              mid, judge_reason, verdict))

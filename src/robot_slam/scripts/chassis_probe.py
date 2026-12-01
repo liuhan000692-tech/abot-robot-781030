@@ -72,6 +72,23 @@ class Probe(object):
         self.cmd_rx_frames += 1
         return
 
+    def _snapshot(self):
+        """同一时刻抓取两路里程计与 /cmd_vel 计数，作为窗口基准或窗口终点"""
+        return {
+            't': rospy.get_time(),
+            'odom_yaw': self.odom_yaw,
+            'odom_x': self.odom_x,
+            'odom_y': self.odom_y,
+            'odom_frames': self.odom_frames,
+            'stamp_adv': self.odom_stamp_adv,
+            'stamp': self.odom_stamp,
+            'wheel_yaw': self.wheel_yaw,
+            'wheel_x': self.wheel_x,
+            'wheel_y': self.wheel_y,
+            'wheel_frames': self.wheel_frames,
+            'cmd_rx': self.cmd_rx_frames,
+        }
+
     @staticmethod
     def _norm(a):
         while a > math.pi:
@@ -107,45 +124,52 @@ class Probe(object):
                 self.tx_frames += 1
                 rate.sleep()
         finally:
-            # 统一退出清理：异常、Ctrl-C、shutdown 都要立即发零速
+            # 控制窗口终点必须在发零速之前抓；停车后的漂移只进观察窗口，不进控制统计
+            ctrl = self._snapshot()
             self.pub.publish(Twist())
-            t_cmd_end = rospy.get_time()
+        t_cmd_end = ctrl['t']
         rospy.sleep(0.3)
-        t_obs_end = rospy.get_time()
+        post = self._snapshot()
 
         cmd_dur = max(t_cmd_end - t_cmd_start, 0.0)
-        obs_dur = t_obs_end - t_cmd_start
+        obs_dur = post['t'] - t_cmd_end
         cmd_deg = math.degrees(wz * cmd_dur)
         cmd_m = vx * cmd_dur
 
-        odom_deg = None if (self.odom_yaw is None or oy0 is None) else math.degrees(self._norm(self.odom_yaw - oy0))
-        wheel_deg = None if (self.wheel_yaw is None or wy0 is None) else math.degrees(self._norm(self.wheel_yaw - wy0))
-        odom_dx = None if (self.odom_x is None or ox0 is None) else self.odom_x - ox0
-        odom_dy = None if (self.odom_y is None or oyo0 is None) else self.odom_y - oyo0
-        wheel_dx = None if (self.wheel_x is None or wx0 is None) else self.wheel_x - wx0
-        wheel_dy = None if (self.wheel_y is None or wyo0 is None) else self.wheel_y - wyo0
+        odom_deg = None if (ctrl['odom_yaw'] is None or oy0 is None) else math.degrees(self._norm(ctrl['odom_yaw'] - oy0))
+        wheel_deg = None if (ctrl['wheel_yaw'] is None or wy0 is None) else math.degrees(self._norm(ctrl['wheel_yaw'] - wy0))
+        odom_dx = None if (ctrl['odom_x'] is None or ox0 is None) else ctrl['odom_x'] - ox0
+        odom_dy = None if (ctrl['odom_y'] is None or oyo0 is None) else ctrl['odom_y'] - oyo0
+        wheel_dx = None if (ctrl['wheel_x'] is None or wx0 is None) else ctrl['wheel_x'] - wx0
+        wheel_dy = None if (ctrl['wheel_y'] is None or wyo0 is None) else ctrl['wheel_y'] - wyo0
         odom_dist = None if (odom_dx is None or odom_dy is None) else math.hypot(odom_dx, odom_dy)
         wheel_dist = None if (wheel_dx is None or wheel_dy is None) else math.hypot(wheel_dx, wheel_dy)
 
-        ratio = None if abs(cmd_deg) < 0.5 or odom_deg is None else odom_deg / cmd_deg
-        stamp_delta_ms = None if (self.odom_stamp is None or st0 is None) else (self.odom_stamp - st0) * 1000.0
+        post_odom_deg = None if (post['odom_yaw'] is None or ctrl['odom_yaw'] is None) else math.degrees(self._norm(post['odom_yaw'] - ctrl['odom_yaw']))
+        post_wheel_deg = None if (post['wheel_yaw'] is None or ctrl['wheel_yaw'] is None) else math.degrees(self._norm(post['wheel_yaw'] - ctrl['wheel_yaw']))
 
-        rospy.loginfo('[底盘测试] 计时：指令 %.2f s（分母只用这段）｜反馈观察 %.2f s（含 0.3 s 停稳，不计入积分）｜发布 %d 帧' % (
+        ratio = None if abs(cmd_deg) < 0.5 or odom_deg is None else odom_deg / cmd_deg
+        stamp_delta_ms = None if (ctrl['stamp'] is None or st0 is None) else (ctrl['stamp'] - st0) * 1000.0
+
+        rospy.loginfo('[底盘测试] 控制窗口 %.2f s（积分分母）｜停车后观察 %.2f s（不并入统计）｜发布 %d 帧' % (
          cmd_dur, obs_dur, self.tx_frames))
         rospy.loginfo('[底盘测试] 指令：wz=%+.2f rad/s → %+.2f 度｜vx=%+.2f m/s → %.3f m' % (
          wz, cmd_deg, vx, cmd_m))
-        rospy.loginfo('[底盘测试] /odom      帧 %d｜净转角 %s 度｜位移 %s m（dx=%s dy=%s）｜比值 %s｜stamp_adv %d｜stamp_delta %s' % (
-         self.odom_frames - of0, self._fmt(odom_deg), self._fmt(odom_dist, '%.3f'),
+        rospy.loginfo('[底盘测试] ctrl /odom      帧 %d｜净转角 %s 度｜位移 %s m（dx=%s dy=%s）｜比值 %s｜stamp_adv %d｜stamp_delta %s' % (
+         ctrl['odom_frames'] - of0, self._fmt(odom_deg), self._fmt(odom_dist, '%.3f'),
          self._fmt(odom_dx, '%+.3f'), self._fmt(odom_dy, '%+.3f'),
          'n/a' if ratio is None else '%+.0f%%' % (ratio * 100.0),
-         self.odom_stamp_adv - sa0,
+         ctrl['stamp_adv'] - sa0,
          'n/a' if stamp_delta_ms is None else '%.0f ms' % stamp_delta_ms))
-        rospy.loginfo('[底盘测试] /wheel_odom 帧 %d｜净转角 %s 度｜位移 %s m（dx=%s dy=%s）' % (
-         self.wheel_frames - wf0, self._fmt(wheel_deg), self._fmt(wheel_dist, '%.3f'),
+        rospy.loginfo('[底盘测试] ctrl /wheel_odom 帧 %d｜净转角 %s 度｜位移 %s m（dx=%s dy=%s）' % (
+         ctrl['wheel_frames'] - wf0, self._fmt(wheel_deg), self._fmt(wheel_dist, '%.3f'),
          self._fmt(wheel_dx, '%+.3f'), self._fmt(wheel_dy, '%+.3f')))
-        rospy.loginfo('[底盘测试] /cmd_vel   收包 %d 帧（本节点发布 %d 帧；明显偏多说明同时段有其它速度源）｜最后值 %s' % (
-         self.cmd_rx_frames - cf0, self.tx_frames,
-         'none' if not self.cmd_rx else '%+.2f' % self.cmd_rx[-1]))
+        rospy.loginfo('[底盘测试] ctrl /cmd_vel   收包 %d 帧（本节点发布 %d 帧；明显偏多说明同时段有其它速度源）' % (
+         ctrl['cmd_rx'] - cf0, self.tx_frames))
+        rospy.loginfo('[底盘测试] post_stop  odom 变化 %s 度｜wheel 变化 %s 度｜帧 odom %d / wheel %d｜cmd_rx %d（零速回环）' % (
+         self._fmt(post_odom_deg), self._fmt(post_wheel_deg),
+         post['odom_frames'] - ctrl['odom_frames'], post['wheel_frames'] - ctrl['wheel_frames'],
+         post['cmd_rx'] - ctrl['cmd_rx']))
         rospy.loginfo('[底盘测试] 判读：wheel 与 odom 同向同幅且接近指令 -> 底盘与反馈正常；两者都远小于指令 -> 底盘少转；仅 odom 偏离 -> 融合链路问题。以上仍需结合车身实际观测')
         return
 
