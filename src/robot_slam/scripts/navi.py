@@ -134,6 +134,11 @@ AIM_TURN_TOL_DEG = 0.7
 AIM_TURN_TIMEOUT = 2.0
 AIM_TURN_START_GRACE = 0.8
 AIM_TURN_STALL_TIME = 0.5
+# 航向闭环 PD：微分项抑制接近容差时的过冲；加速度限幅抑制启停冲击
+# 注意 min_speed 仍保持 AIM_TURN_MIN_WZ=0.4，低于底盘死区会导致车不动，不能下调
+AIM_TURN_P_GAIN = 2.5
+AIM_TURN_D_GAIN = 0.10
+AIM_TURN_MAX_ACCEL = 3.0
 AR_AIM_TURN_RATE_HZ = 40.0
 AR_AIM_TURN_TOL_DEG = 0.4
 AIM_FINE_TUNE_MAX_STALL = 6
@@ -146,7 +151,12 @@ AR2_RELOAD_DELAY_SEC = 0.8
 AR2_FLIGHT_TIME = 0.1
 AR2_LEAD_TOTAL_SEC = AR2_STOP_DELAY_SEC + AR2_FIRE_DELAY_SEC + AR2_FLIGHT_TIME
 AR2_LEAD_MAX_M = 0.15
-AR2_VX_WINDOW_SEC = 2.5
+# 炮弹初速（m/s）：用于按实测距离动态换算飞行时间，替换原来固定的 AR2_FLIGHT_TIME。
+# 标定方法：实测「出膛到下靶」时间 t0，把本值改为 目标距离 / t0；改大则提前量变小。
+PROJECTILE_SPEED_MPS = 15.0
+# 移动靶速度估计：短窗 + 指数衰减权重，避免 2.5 s 窗口跨越往复拐点把正反速度抵消。
+AR2_VX_WINDOW_SEC = 1.0
+AR2_VX_DECAY_TAU = 0.35
 AR2_VX_HOLD_SEC = 1.5
 AR2_VX_MAX = 0.8
 AR2_VX_MIN_SAMPLES = 2
@@ -294,6 +304,7 @@ class navigation_demo():
         self._ser_err = 0
         self._shoot_timer = None
         self._shoot_fields = ()
+        self._finish_timer = None
         self._fine_tune_stall = 0
         self._fine_tune_last_err = None
         self.aim_enabled = True
@@ -440,6 +451,9 @@ class navigation_demo():
             wz = 0.0
             best = None
             best_t = t_start
+            prev_err = None
+            prev_t = t_start
+            prev_wz = 0.0
             while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
                 now = rospy.get_time()
                 err = self._normalize_angle(target - self.odom_yaw)
@@ -453,10 +467,19 @@ class navigation_demo():
                      math.degrees(ang), wz, now - t_start,
                      math.degrees(ang - err)))
                     break
-                wz = 2.5 * err
-                wz = max(-max_speed, min(max_speed, wz))
-                if abs(wz) < min_speed:
-                    wz = min_speed if err > 0 else -min_speed
+                # P + D：微分项抑制接近容差时的过冲（原纯 P 在 ±0.4 rad/s 硬切处反复震荡）
+                dt = max(now - prev_t, 1e-3)
+                d_err = 0.0 if prev_err is None else (err - prev_err) / dt
+                prev_err = err
+                prev_t = now
+                raw_wz = AIM_TURN_P_GAIN * err + AIM_TURN_D_GAIN * d_err
+                raw_wz = max(-max_speed, min(max_speed, raw_wz))
+                if abs(raw_wz) < min_speed:
+                    raw_wz = min_speed if err > 0 else -min_speed
+                # 角加速度限幅：避免启停冲击与速度指令阶跃
+                max_delta = AIM_TURN_MAX_ACCEL * dt
+                wz = max(prev_wz - max_delta, min(prev_wz + max_delta, raw_wz))
+                prev_wz = wz
                 msg = Twist()
                 msg.angular.z = wz
                 self.pub.publish(msg)
@@ -502,6 +525,10 @@ class navigation_demo():
         窗口内样本凑不齐（丢帧/老化）时，短时间内沿用上一次有效速度，
         避免开火瞬间提前量突然归零。
 
+        2026-12 改进：窗口由 2.5 s 缩短到 AR2_VX_WINDOW_SEC(1.0 s)，并对样本施加
+        指数时间衰减 w=exp(-(now-t)/AR2_VX_DECAY_TAU)。原因：靶做正弦往复平移时，
+        2.5 s 窗口会跨越运动拐点，正反速度相互抵消使 vx 趋近 0 甚至反向。
+
         返回 (vx, n, held)：vx 为横向速度（m/s，正值=靶向右移），
         n 为窗口内有效样本数，held 为 True 表示本次是沿用的旧速度。
         """
@@ -523,20 +550,26 @@ class navigation_demo():
             return (0.0, n, False)
         else:
             pts = []
+            w_sum = 0.0
             for t, x, d, b, y in samples:
+                # 指数时间衰减：新样本权重更高，拐点后能快速反映新的运动方向
+                w = math.exp(-(now - t) / AR2_VX_DECAY_TAU)
                 if b is not None and y is not None and yaw is not None and d is not None and d > 0.15:
-                    pts.append((t, d * math.sin(b + self._normalize_angle(yaw - y))))
+                    pts.append((t, d * math.sin(b + self._normalize_angle(yaw - y)), w))
                 else:
-                    pts.append((t, x))
+                    pts.append((t, x, w))
+                w_sum += w
 
-            t_mean = sum(p[0] for p in pts) / n
-            x_mean = sum(p[1] for p in pts) / n
+            if w_sum <= 1e-09:
+                return (0.0, n, False)
+            t_mean = sum(p[0] * p[2] for p in pts) / w_sum
+            x_mean = sum(p[1] * p[2] for p in pts) / w_sum
             num = 0.0
             den = 0.0
-            for t, x in pts:
+            for t, x, w in pts:
                 dt = t - t_mean
-                num += dt * (x - x_mean)
-                den += dt * dt
+                num += w * dt * (x - x_mean)
+                den += w * dt * dt
 
             if den <= 1e-09:
                 return (0.0, n, False)
@@ -833,6 +866,52 @@ class navigation_demo():
         aim_next(STAGE_TARGET1_ALIGN, 'done')
         return
 
+    def _target2_finish_sequence(self, event=None):
+        """第二靶（旋转靶）开炮与转场：在定时器线程执行，避免阻塞 /ar_pose_marker 回调。
+
+        case 在触发帧内已置为 2，但两次导航共十余秒；若留在回调线程内执行，
+        会阻塞订阅队列，后续 AR 帧堆积并被当作实时数据使用。
+        """
+        self._finish_timer = None
+        try:
+            self._stop_base()
+            rospy.sleep(AR1_FIRE_DELAY_SEC)
+            self._fire('开炮', FIRE_CMD_SHOOT)
+            rospy.sleep(AR1_RELOAD_DELAY_SEC)
+            self._fire('上膛', FIRE_CMD_RELOAD)
+            rospy.sleep(AR1_TRANSITION_DELAY_SEC)
+            self.goto(goals[5])
+            self.goto(goals[2])
+            rospy.sleep(AR1_POST_NAV_DELAY_SEC)
+        except Exception as exc:
+            rospy.logerr('[第二靶] 开炮/转场异常：%s' % exc)
+        finally:
+            self._aim_hits = 0
+            self.orbit_t2.clear()
+            self._fine_tune_stall = 0
+            self._fine_tune_last_err = None
+            self.reset_t2_track()
+            self.aim_enabled = True
+        return
+
+    def _target3_finish_sequence(self, event=None):
+        """第三靶（移动靶）开炮与收尾：同样放定时器线程，开炮后不再占用 AR 回调。"""
+        self._finish_timer = None
+        try:
+            self._stop_base()
+            rospy.sleep(AR2_FIRE_DELAY_SEC)
+            self._fire('开炮', FIRE_CMD_SHOOT)
+            rospy.sleep(AR2_RELOAD_DELAY_SEC)
+            self._fire('上膛', FIRE_CMD_RELOAD)
+            self.goto(goals[3])
+            self.end()
+            if AUTO_FLOW:
+                self.speak_and_wait('任务完成', marker='任务完成', timeout=20.0)
+            rospy.sleep(1)
+        except Exception as exc:
+            rospy.logerr('[第三靶] 开炮/收尾异常：%s' % exc)
+        return
+
     def ar_cb(self, data):
         global Max_y
         global Min_y
@@ -919,23 +998,15 @@ class navigation_demo():
                         if aim_saturated and aim_dx_abs > AR1_FIRE_TOL_M:
                             aim_event(STAGE_TARGET2_ALIGN, 'SHOOT_DEGRADED', fields + (('residual_dx', aim_dx),))
                         aim_event(STAGE_TARGET2_ALIGN, 'SHOOT', fields + (('hits', AIM_CONFIRM_FRAMES),))
-                        rospy.sleep(AR1_FIRE_DELAY_SEC)
-                        self._fire('开炮', FIRE_CMD_SHOOT)
-                        rospy.sleep(AR1_RELOAD_DELAY_SEC)
-                        self._fire('上膛', FIRE_CMD_RELOAD)
-                        rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-                        self.aim_enabled = False
-                        self.goto(goals[5])
-                        self.goto(goals[2])
-                        self.aim_enabled = True
-                        self._aim_hits = 0
-                        rospy.sleep(AR1_POST_NAV_DELAY_SEC)
                         case = 2
                         aim_next(STAGE_TARGET2_ALIGN, 'done', [m.id for m in data.markers])
                         self.orbit_t2.clear()
                         self._fine_tune_stall = 0
                         self._fine_tune_last_err = None
                         self.reset_t2_track()
+                        # 开炮 + 两次导航共十余秒，移交定时器线程，避免阻塞 /ar_pose_marker 回调
+                        self.aim_enabled = False
+                        self._finish_timer = rospy.Timer(rospy.Duration(0.01), self._target2_finish_sequence, oneshot=True)
                         # case 已在本帧循环内改为 2，而本帧 AR 数据是十余秒前（上面两次 goto）
                         # 的旧观测；若继续遍历本帧剩余 marker，会立即进入 target3 分支并用旧位姿
                         # 判定，AR2_CONFIRM_FRAMES=1 只需一帧即可开炮，导致车未到位就误开炮。
@@ -950,14 +1021,17 @@ class navigation_demo():
                     aim_dist = self._marker_range(marker)
                     vx, vx_n, vx_held = self.estimate_t2_vx(ar_x_0, cur_t, aim_dist)
                     lead = 0.0
+                    # 飞行时间按实测距离动态换算（不低于原固定值，避免提前量反而变小）
+                    flight_sec = max(AR2_FLIGHT_TIME, aim_dist / max(PROJECTILE_SPEED_MPS, 1.0))
+                    lead_sec = AR2_STOP_DELAY_SEC + AR2_FIRE_DELAY_SEC + flight_sec
                     if AR2_LEAD_ENABLE and (vx_n >= AR2_VX_MIN_SAMPLES or vx_held):
-                        lead = max(-AR2_LEAD_MAX_M, min(AR2_LEAD_MAX_M, vx * AR2_LEAD_TOTAL_SEC))
+                        lead = max(-AR2_LEAD_MAX_M, min(AR2_LEAD_MAX_M, vx * lead_sec))
                     aim_dx = ar_x_0 - AR2_AIM_OFFSET_M + lead
                     ar_x_0_abs = abs(aim_dx)
                     aim_ang = self._aim_bearing(aim_dx, aim_dist)
                     fields = (('dx', ar_x_0), ('dx_eff', aim_dx), ('aim_off', AR2_AIM_OFFSET_M),
                      (
-                      'lead', lead), ('vx', vx), ('vx_n', vx_n), ('vx_hold', vx_held),
+                      'lead', lead), ('lead_sec', lead_sec), ('vx', vx), ('vx_n', vx_n), ('vx_hold', vx_held),
                      (
                       'dist', aim_dist), ('aim_deg', math.degrees(aim_ang)),
                      (
@@ -972,17 +1046,12 @@ class navigation_demo():
                             continue
                         self._aim_hits = 0
                         aim_event(STAGE_TARGET3_ALIGN, 'SHOOT', fields + (('hits', AR2_CONFIRM_FRAMES),))
-                        rospy.sleep(AR2_FIRE_DELAY_SEC)
-                        self._fire('开炮', FIRE_CMD_SHOOT)
-                        rospy.sleep(AR2_RELOAD_DELAY_SEC)
-                        self._fire('上膛', FIRE_CMD_RELOAD)
                         case = 3
                         aim_next(STAGE_TARGET3_ALIGN, 'done', [m.id for m in data.markers])
-                        navi.goto(goals[3])
-                        navi.end()
-                        if AUTO_FLOW:
-                            navi.speak_and_wait('任务完成', marker='任务完成', timeout=20.0)
-                        rospy.sleep(1)
+                        # 开炮 + 终点导航 + 播报移交定时器线程；同时修正原先调用全局 navi 的耦合
+                        self.aim_enabled = False
+                        self._finish_timer = rospy.Timer(rospy.Duration(0.01), self._target3_finish_sequence, oneshot=True)
+                        return
                     else:
                         self._aim_hits = 0
                         wz = self._turn_odom_rad(aim_ang, max_speed=AIM_ROTATE_SPEED, tol_deg=AR_AIM_TURN_TOL_DEG, rate_hz=AR_AIM_TURN_RATE_HZ)
