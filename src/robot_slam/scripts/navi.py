@@ -437,6 +437,8 @@ class navigation_demo():
         if self.odom_yaw is None:
             # /odom 无航向数据时退回定时脉冲转向，保证车仍能转动，
             # 而不是直接放弃（否则 wz=0，车不动，永远对准不了、开不了炮）。
+            # 原先这条提前返回完全静默，导致「从未收到 /odom」与「运行中收包变少」无法区分，这里补留痕。
+            rospy.logwarn_throttle(5.0, '[底盘] 无 /odom 航向，转向退化为定时脉冲（无法闭环）：累计收到 %d 帧，请检查里程计节点与话题名；此路径下的停摆只能判为「不可判定」' % self.odom_frames)
             return self._pulse_turn(ang_rad, speed=AIM_FINE_TUNE_MIN_WZ,
                                     max_deg=AIM_PULSE_MAX_DEG, max_time=AIM_PULSE_MAX_TIME)
         else:
@@ -499,54 +501,73 @@ class navigation_demo():
                 self.pub.publish(msg)
                 rate.sleep()
 
-            # 未触发停摆但执行明显不足时也留痕（限频），便于提前发现底盘/里程计问题
+            # 未触发停摆但比值明显偏低时也留痕（限频）；ratio 为 None 表示不可判定，不报警
             verdict, cmd_deg, actual_deg, frames, age, ratio = self._turn_exec_report(ang, err, seq0, cmd_integral)
-            if abs(cmd_deg) > 3.0 and ratio < 0.5:
-                rospy.logwarn_throttle(3.0, '[底盘] 转向执行不足：指令净角 %.2f 度，/odom 实测 %.2f 度（%.0f%%），%s' % (
-                 cmd_deg, actual_deg, ratio * 100.0, verdict))
+            if ratio is not None and abs(cmd_deg) >= 3.0 and ratio < 0.5:
+                rospy.logwarn_throttle(3.0, '[底盘] 转向执行偏差：指令净角 %+.2f 度，/odom 自报净角 %+.2f 度（%+.0f%%，%d 帧），%s' % (
+                 cmd_deg, actual_deg, ratio * 100.0, frames, verdict))
 
             self._stop_base()
             return wz
 
     def _turn_exec_report(self, ang, err, seq0, cmd_integral):
-        """汇总一次转向的执行质量，把「转不动」拆成四种可区分的原因。
+        """汇总一次转向的「可观测证据」，不做超出证据的归因。
 
-        只看「转了 0 度」无法判断是底盘不执行、里程计不更新，还是其它节点抢了
-        /cmd_vel —— 三者的处理方式完全不同，所以这里同时给出 odom 帧数/新鲜度
-        与「指令净角 vs 实测角度」的比值，作为判定依据。
+        能确认的只有三件事：
+          1) 本次发出的角速度指令（带符号净角）；
+          2) 区间内 /odom 回调到达的帧数与最后一帧距今时间 —— 这只能证明节点在收包，
+             上游驱动在读取失败时也可能给缓存数据打上新时间戳，不能证明车身真的转动；
+          3) /odom 自身报告的航向变化（带符号净角）。
 
-        返回 (verdict, cmd_deg, actual_deg, frames, age, ratio)
+        因此只给「比值」和「不可判定」两类结论：比值低只能说明 /odom 报告的转动
+        明显小于发布端估算，究竟是底盘未执行、里程计失真还是 /cmd_vel 被覆盖，
+        仍需 /wheel_odom 与车身实际运动对照。方向相反或指令过小时一律判为不可判定，
+        避免用绝对值比值把「反向同幅」误判成执行正常。
+
+        返回 (verdict, cmd_deg, actual_deg, frames, age, ratio)；ratio 为 None 表示不可判定。
         """
         actual_rad = ang - err
+        cmd_rad = cmd_integral
         frames = self.odom_frames - seq0
         age = -1.0 if self.odom_last_t is None else rospy.get_time() - self.odom_last_t
-        ratio = abs(actual_rad) / abs(cmd_integral) if abs(cmd_integral) > 1e-06 else 0.0
-        if age < 0.0:
-            verdict = '从未收到 /odom，无法判断（先检查里程计节点与话题名）'
-        elif age > 0.3 or frames < 3:
-            verdict = '里程计断流：本次仅收到 %d 帧、最后更新 %.0f ms 前，不能据此判断底盘是否执行（先修 odom 再看底盘）' % (
-             frames, age * 1000.0)
-        elif ratio < 0.3:
-            verdict = '/odom 正常（%d 帧，最后 %.0f ms 前）但车身近乎未转（实际/指令=%.0f%%）→ 底盘未执行指令：优先查 /cmd_vel 是否被其它节点抢占、驱动使能/急停/供电' % (
-             frames, age * 1000.0, ratio * 100.0)
-        elif ratio < 0.8:
-            verdict = '/odom 正常（%d 帧）但实际转角仅达指令的 %.0f%% → 执行不足：打滑、限速、负载或底盘保护' % (
-             frames, ratio * 100.0)
+        age_txt = '从未收到' if age < 0.0 else '%.0f ms 前' % (age * 1000.0)
+        cmd_deg = math.degrees(cmd_rad)
+        actual_deg = math.degrees(actual_rad)
+        ratio = None
+        if abs(cmd_deg) < 0.5:
+            verdict = '不可判定：本次指令净角仅 %+.2f 度，样本太小（多为原地微调或正反修正相互抵消）' % cmd_deg
+        elif frames < 3 or age < 0.0 or age > 0.3:
+            verdict = '不可判定：本次仅收到 %d 帧 /odom（最后帧 %s），样本不足或收包中断；有帧也只证明节点在收包，不能证明车身转动' % (
+             frames, age_txt)
+        elif actual_rad * cmd_rad <= 0.0:
+            verdict = '不可判定：/odom 报告的转动方向（%+.2f 度）与指令方向（%+.2f 度）不一致，疑似里程计失真或底盘反向，需现场核实' % (
+             actual_deg, cmd_deg)
         else:
-            verdict = '/odom 正常（%d 帧），实际/指令=%.0f%% → 执行正常，未达容差更可能是容差过小或超时过短' % (
-             frames, ratio * 100.0)
-        return (verdict, math.degrees(cmd_integral), math.degrees(actual_rad), frames, age, ratio)
+            ratio = actual_rad / cmd_rad
+            if ratio < 0.3:
+                verdict = '收到 /odom 且其报告的转动（%+.2f 度）明显小于发布端估算（%+.2f 度，%+.0f%%），原因待核实：可能是底盘未执行、里程计失真或 /cmd_vel 被其它节点覆盖，需用 /wheel_odom 与车身实际运动对照' % (
+                 actual_deg, cmd_deg, ratio * 100.0)
+            elif ratio < 0.8:
+                verdict = '收到 /odom，报告转动为指令估算的 %+.0f%%（%+.2f / %+.2f 度），方向一致但偏低，疑似打滑、限速或负载' % (
+                 ratio * 100.0, actual_deg, cmd_deg)
+            else:
+                verdict = '收到 /odom，报告转动与指令估算基本一致（%+.0f%%，%+.2f / %+.2f 度）；若仍未达容差，更可能是容差过小或超时过短' % (
+                 ratio * 100.0, actual_deg, cmd_deg)
+        return (verdict, cmd_deg, actual_deg, frames, age, ratio)
 
     def _log_turn_stall(self, ang, err, last_wz, elapsed, seq0, cmd_integral):
-        """停摆快照：目标角、指令净角、实测角、odom 健康度、自动判定与排查顺序"""
+        """停摆快照：目标角、指令净角、/odom 自报净角、收包情况、比值与排查顺序"""
         verdict, cmd_deg, actual_deg, frames, age, ratio = self._turn_exec_report(ang, err, seq0, cmd_integral)
-        rospy.logwarn('[底盘] 转向停摆：目标 %.2f 度｜持续 %.2f s｜最后指令 %.2f rad/s｜指令净角 %.2f 度 vs /odom 实测 %.2f 度｜帧数 %d｜最后帧 %.0f ms 前' % (
-         math.degrees(ang), elapsed, last_wz, cmd_deg, actual_deg, frames, age * 1000.0))
+        age_txt = '从未收到' if age < 0.0 else '%.0f ms 前' % (age * 1000.0)
+        ratio_txt = '不可判定' if ratio is None else '%+.0f%%' % (ratio * 100.0)
+        rospy.logwarn('[底盘] 转向停摆：目标 %+.2f 度｜持续 %.2f s｜最后指令 %.2f rad/s｜指令净角 %+.2f 度｜/odom 自报净角 %+.2f 度｜比值 %s｜收包 %d 帧（最后帧 %s）' % (
+         math.degrees(ang), elapsed, last_wz, cmd_deg, actual_deg, ratio_txt, frames, age_txt))
         rospy.logwarn('[底盘] 发生位置：odom=(%.2f, %.2f)｜阶段 case=%d（0=靶1, 1=靶2, 2=靶3, 3=收尾）' % (
          self.odom_x if self.odom_x is not None else 0.0,
          self.odom_y if self.odom_y is not None else 0.0, case))
         rospy.logwarn('[底盘] 判定：%s' % verdict)
-        rospy.logwarn('[底盘] 排查顺序：① rostopic hz /odom 看里程计是否更新；② rostopic info /cmd_vel 确认除 move_base 外没有其它节点在抢速度；③ 若存在 /wheel_odom，对比 /wheel_odom 与 /odom 是否同步；④ 断开发射机构后单独下发转向，观察车身是否真的转动')
+        rospy.logwarn('[底盘] 说明：本条日志只能缩小范围，不能单独区分「底盘没转 / 里程计失真 / 速度指令被覆盖」，需结合 /wheel_odom 与车身实际运动')
+        rospy.logwarn('[底盘] 排查顺序：① rostopic hz /odom 看收包是否连续；② rostopic info /cmd_vel 确认除 move_base 外没有其它发布者；③ 若存在 /wheel_odom，对比 /wheel_odom 与 /odom；④ 断开发射机构后单独下发转向，同步记录车身实际转角')
         return
 
     def _turn_odom_px(self, err_px, **kwargs):
