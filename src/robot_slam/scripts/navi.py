@@ -319,6 +319,9 @@ class navigation_demo():
         self.odom_yaw_start = None
         self.odom_x = None
         self.odom_y = None
+        # 里程计健康度：帧计数与最近一次更新时间，用于区分「底盘没转」和「里程计断流」
+        self.odom_frames = 0
+        self.odom_last_t = None
         self.odom_sub = rospy.Subscriber('/odom', Odometry, self._odom_cb)
         rospy.set_param('/startup_phase', self.startup_phase)
         self.set_pose_pub = rospy.Publisher('/initialpose', PoseWithCovarianceStamped, queue_size=5)
@@ -361,6 +364,8 @@ class navigation_demo():
         self.odom_yaw = yaw
         self.odom_x = msg.pose.pose.position.x
         self.odom_y = msg.pose.pose.position.y
+        self.odom_frames += 1
+        self.odom_last_t = rospy.get_time()
         return
 
     def set_startup_phase(self, new_phase, expected=None):
@@ -441,6 +446,12 @@ class navigation_demo():
                 return 0.0
             target = self._normalize_angle(self.odom_yaw + ang)
             tol = math.radians(abs(float(tol_deg)))
+            # 大角度转向留痕（微调不打印，避免刷屏），便于事后按点位/阶段定位问题
+            if abs(math.degrees(ang)) >= 5.0:
+                rospy.loginfo('[底盘] 转向开始：目标 %.2f 度｜当前 %.2f 度｜阶段 case=%d｜odom=(%.2f, %.2f)' % (
+                 math.degrees(ang), math.degrees(self.odom_yaw), case,
+                 self.odom_x if self.odom_x is not None else 0.0,
+                 self.odom_y if self.odom_y is not None else 0.0))
             max_speed = abs(float(max_speed))
             min_speed = abs(float(min_speed))
             if max_speed < min_speed:
@@ -449,11 +460,14 @@ class navigation_demo():
             deadline = t_start + float(timeout)
             rate = rospy.Rate(float(rate_hz))
             wz = 0.0
+            err = 0.0
             best = None
             best_t = t_start
             prev_err = None
             prev_t = t_start
             prev_wz = 0.0
+            seq0 = self.odom_frames
+            cmd_integral = 0.0
             while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
                 now = rospy.get_time()
                 err = self._normalize_angle(target - self.odom_yaw)
@@ -463,9 +477,7 @@ class navigation_demo():
                     best = abs(err)
                     best_t = now
                 elif now - t_start > AIM_TURN_START_GRACE and now - best_t > AIM_TURN_STALL_TIME:
-                    rospy.logwarn('[底盘] 转向停摆：目标 %.2f 度，已输出 %.2f rad/s 持续 %.2f s，/odom 实际仅转过 %.3f 度。若反复出现且实际转角接近 0，说明车没执行速度指令：请用 rostopic info /cmd_vel 检查是否有其他节点在抢速度，或用 rostopic echo /odom 确认里程计仍在更新' % (
-                     math.degrees(ang), wz, now - t_start,
-                     math.degrees(ang - err)))
+                    self._log_turn_stall(ang, err, wz, now - t_start, seq0, cmd_integral)
                     break
                 # P + D：微分项抑制接近容差时的过冲（原纯 P 在 ±0.4 rad/s 硬切处反复震荡）
                 dt = max(now - prev_t, 1e-3)
@@ -480,13 +492,62 @@ class navigation_demo():
                 max_delta = AIM_TURN_MAX_ACCEL * dt
                 wz = max(prev_wz - max_delta, min(prev_wz + max_delta, raw_wz))
                 prev_wz = wz
+                # 带符号积分：正反修正会相互抵消，得到「期望净转角」，便于与实际转角对比
+                cmd_integral += wz * dt
                 msg = Twist()
                 msg.angular.z = wz
                 self.pub.publish(msg)
                 rate.sleep()
 
+            # 未触发停摆但执行明显不足时也留痕（限频），便于提前发现底盘/里程计问题
+            verdict, cmd_deg, actual_deg, frames, age, ratio = self._turn_exec_report(ang, err, seq0, cmd_integral)
+            if abs(cmd_deg) > 3.0 and ratio < 0.5:
+                rospy.logwarn_throttle(3.0, '[底盘] 转向执行不足：指令净角 %.2f 度，/odom 实测 %.2f 度（%.0f%%），%s' % (
+                 cmd_deg, actual_deg, ratio * 100.0, verdict))
+
             self._stop_base()
             return wz
+
+    def _turn_exec_report(self, ang, err, seq0, cmd_integral):
+        """汇总一次转向的执行质量，把「转不动」拆成四种可区分的原因。
+
+        只看「转了 0 度」无法判断是底盘不执行、里程计不更新，还是其它节点抢了
+        /cmd_vel —— 三者的处理方式完全不同，所以这里同时给出 odom 帧数/新鲜度
+        与「指令净角 vs 实测角度」的比值，作为判定依据。
+
+        返回 (verdict, cmd_deg, actual_deg, frames, age, ratio)
+        """
+        actual_rad = ang - err
+        frames = self.odom_frames - seq0
+        age = -1.0 if self.odom_last_t is None else rospy.get_time() - self.odom_last_t
+        ratio = abs(actual_rad) / abs(cmd_integral) if abs(cmd_integral) > 1e-06 else 0.0
+        if age < 0.0:
+            verdict = '从未收到 /odom，无法判断（先检查里程计节点与话题名）'
+        elif age > 0.3 or frames < 3:
+            verdict = '里程计断流：本次仅收到 %d 帧、最后更新 %.0f ms 前，不能据此判断底盘是否执行（先修 odom 再看底盘）' % (
+             frames, age * 1000.0)
+        elif ratio < 0.3:
+            verdict = '/odom 正常（%d 帧，最后 %.0f ms 前）但车身近乎未转（实际/指令=%.0f%%）→ 底盘未执行指令：优先查 /cmd_vel 是否被其它节点抢占、驱动使能/急停/供电' % (
+             frames, age * 1000.0, ratio * 100.0)
+        elif ratio < 0.8:
+            verdict = '/odom 正常（%d 帧）但实际转角仅达指令的 %.0f%% → 执行不足：打滑、限速、负载或底盘保护' % (
+             frames, ratio * 100.0)
+        else:
+            verdict = '/odom 正常（%d 帧），实际/指令=%.0f%% → 执行正常，未达容差更可能是容差过小或超时过短' % (
+             frames, ratio * 100.0)
+        return (verdict, math.degrees(cmd_integral), math.degrees(actual_rad), frames, age, ratio)
+
+    def _log_turn_stall(self, ang, err, last_wz, elapsed, seq0, cmd_integral):
+        """停摆快照：目标角、指令净角、实测角、odom 健康度、自动判定与排查顺序"""
+        verdict, cmd_deg, actual_deg, frames, age, ratio = self._turn_exec_report(ang, err, seq0, cmd_integral)
+        rospy.logwarn('[底盘] 转向停摆：目标 %.2f 度｜持续 %.2f s｜最后指令 %.2f rad/s｜指令净角 %.2f 度 vs /odom 实测 %.2f 度｜帧数 %d｜最后帧 %.0f ms 前' % (
+         math.degrees(ang), elapsed, last_wz, cmd_deg, actual_deg, frames, age * 1000.0))
+        rospy.logwarn('[底盘] 发生位置：odom=(%.2f, %.2f)｜阶段 case=%d（0=靶1, 1=靶2, 2=靶3, 3=收尾）' % (
+         self.odom_x if self.odom_x is not None else 0.0,
+         self.odom_y if self.odom_y is not None else 0.0, case))
+        rospy.logwarn('[底盘] 判定：%s' % verdict)
+        rospy.logwarn('[底盘] 排查顺序：① rostopic hz /odom 看里程计是否更新；② rostopic info /cmd_vel 确认除 move_base 外没有其它节点在抢速度；③ 若存在 /wheel_odom，对比 /wheel_odom 与 /odom 是否同步；④ 断开发射机构后单独下发转向，观察车身是否真的转动')
+        return
 
     def _turn_odom_px(self, err_px, **kwargs):
         """像素误差 -> 航向闭环转向（模板靶）。err>0 时顺时针修正，与比例控制同向。"""
