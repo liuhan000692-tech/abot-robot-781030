@@ -644,11 +644,16 @@ def run_once(opts):
         print('[失败] %s' % err, flush=True)
         return 3
 
+    # 单次 8 s 超时 + 最多 2 次尝试（中间固定 sleep 1 s）：最坏 8 + 1 + 8 = 17 s，
+    # 留在裁判「20 s 无状态变化」红线之内。原来写死 30 s × 2 次，弱网最长卡 60 s，
+    # 会把整条流程拖过红线直接判停，且 --timeout 传参对模型请求完全无效。
     t0 = time.time()
-    raw, err = request_model(client, model, SAVE_PATH, 30.0, 2)
+    raw, err = request_model(client, model, SAVE_PATH, 8.0, 2)
     cost = time.time() - t0
     if not raw:
-        print('[失败] 调用大模型失败', flush=True)
+        print('[失败] 调用大模型失败（单次超时 8.0 s，共 2 次尝试，累计 %.1f s）' % cost, flush=True)
+        if 'timeout' in (err or '').lower() or 'timed out' in (err or '').lower():
+            print('  超时原因: 8.0 s 内模型没有返回（弱网/服务端排队），已放弃识别', flush=True)
         print('  原始报错: %s' % err, flush=True)
         print('  %s' % explain_error(err), flush=True)
         return 3

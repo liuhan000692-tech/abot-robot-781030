@@ -45,6 +45,8 @@ int speak(const std::string& text, double timeout_sec)
     name << "/tmp/tts_edge_" << static_cast<long>(getpid()) << ".mp3";
     const std::string media = name.str();
 
+    // 退出码必须先存下来再删临时文件：rm -f 恒返回 0，若写成「...; rm -f ...」，
+    // 断网/edge-tts 失败时状态会被 rm 覆盖成 0，上层误判为播报成功。
     std::string pipeline =
         "edge-tts --text " + shell_quote(text) +
         " --voice zh-CN-XiaoxiaoNeural"
@@ -52,7 +54,7 @@ int speak(const std::string& text, double timeout_sec)
         " --volume=+0% "
         " --write-media " + shell_quote(media) +
         " 2>/dev/null && mpv " + shell_quote(media) + " --no-video --quiet"
-        "; rm -f " + shell_quote(media);
+        "; rc=$?; rm -f " + shell_quote(media) + "; exit $rc";
 
     std::ostringstream cmd;
     // -k 2：先 TERM 整条管道（超时会连子进程组一起发信号），2 s 后仍不退则 KILL

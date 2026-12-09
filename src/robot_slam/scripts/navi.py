@@ -684,7 +684,10 @@ class navigation_demo():
             cmd_integral = 0.0
             end_reason = 'timeout'
             try:
-                while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None:
+                # _transitioning 由单靶超时兜底在看门狗线程置位：一旦触发，本循环必须
+                # 立刻让出 /cmd_vel，否则瞄准转向会与兜底的转场导航并发抢底盘
+                # （兜底已开始发送导航速度，两路指令互相覆盖，车会原地抖动/走偏）
+                while not rospy.is_shutdown() and rospy.get_time() < deadline and self.odom_yaw is not None and not self._transitioning:
                     now = rospy.get_time()
                     err = self._normalize_angle(target - self.odom_yaw)
                     if abs(err) <= tol:
@@ -736,6 +739,9 @@ class navigation_demo():
 
             if rospy.is_shutdown():
                 end_reason = 'shutdown'
+            elif self._transitioning and end_reason == 'timeout':
+                # 被单靶超时兜底中止：不改写 tol/stall 等已有结论，只区分「兜底中止 vs 真超时」
+                end_reason = 'aborted_by_watchdog'
             elif self.odom_yaw is None:
                 end_reason = 'odom_lost'
             if ctrl is None:
@@ -1391,6 +1397,9 @@ class navigation_demo():
         self._transitioning = True
         try:
             if skip_fire:
+                # 正常开火路径在触发帧内已 _stop_base()；超时跳过路径没经过触发帧，
+                # 这里补停一次，避免带着瞄准转向的残余角速度进转场导航
+                self._stop_base()
                 aim_event(STAGE_TARGET2_ALIGN, 'SKIP_TIMEOUT', ())
             else:
                 # 触发帧内已 _stop_base() 停稳（且 aim_enabled=False 后无新速度指令），
@@ -1426,6 +1435,8 @@ class navigation_demo():
         self._transitioning = True
         try:
             if skip_fire:
+                # 同第二靶：超时跳过路径必须自己停车
+                self._stop_base()
                 aim_event(STAGE_TARGET3_ALIGN, 'SKIP_TIMEOUT', ())
             else:
                 # 同上：触发帧已停稳，重复停车会让实际出膛时刻比 lead_sec 里的
