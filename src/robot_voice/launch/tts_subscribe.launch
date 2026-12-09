@@ -1,3 +1,8 @@
 <launch>
-  <node name="tts_subscribe_node" pkg="robot_voice" type="tts_subscribe" output="screen"/>
+  <!-- 单次播报硬超时：到点强制杀掉「edge-tts | mpv」管道，失败以 ERROR: 事件上报。
+       必须小于 navi.py 的 ~speech_wait_sec（默认 11 s），否则会出现
+       「车已开动、喇叭才响」——语音播报期间车体必须静止，否则不得分。 -->
+  <node name="tts_subscribe_node" pkg="robot_voice" type="tts_subscribe" output="screen">
+    <param name="tts_timeout" value="10.0"/>
+  </node>
 </launch>

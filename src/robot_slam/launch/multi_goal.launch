@@ -17,6 +17,21 @@
       <param name="startup_rotate_timeout" value="12.0"/>
       <param name="startup_settle_time" value="1.0"/>
 
+      <!-- 启动前进：现场按抓图（abot_vlm/temp/vl_now.jpg）微调距离，不必改源码。
+           标定标准：题卡居中、占画面宽 50%~75%、小字不裁边，且车体与围挡留 ≥15 cm。
+           速度 0.25~0.30 m/s 可省 1.5~2 s，但需台架确认不打滑、停车不过冲后再改。 -->
+      <param name="startup_move_dist" value="0.40"/>
+      <param name="startup_move_speed" value="0.15"/>
+
+      <!-- 语音话术：按赛前公布的统一内容逐字修改，内容错误不得分。
+           speech_wait_sec 必须大于 tts_subscribe 的硬超时（~tts_timeout，默认 10 s），
+           否则网络卡顿时会出现「车已开动、喇叭才响」——播报期间车体必须静止。 -->
+      <param name="speech_start" value="比赛开始"/>
+      <param name="speech_target_fmt" value="旋转靶为 %d 号，移动靶为 %d 号"/>
+      <param name="speech_target_marker" value="旋转靶为"/>
+      <param name="speech_end" value="任务完成"/>
+      <param name="speech_wait_sec" value="11.0"/>
+
       <!-- 识别与播报完成后直接前往打靶点位，不再做原地旋转 -->
   </node>
 </launch>

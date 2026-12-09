@@ -87,8 +87,19 @@ STARTUP_STABLE_WINDOW = 0.4
 STARTUP_STABLE_DELTA_DEG = 0.5
 # 启动行为（识别前）：先向前直线行走 40 cm，到位后再旋转自身角度、再开始图片识别。
 # 前进用 /odom 位移闭环（复用 move_by_odom），不改变启动阶段状态机与后续流程。
-STARTUP_MOVE_DIST_M = 0.40   # 启动向前直线行走距离（米）
-STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前）
+STARTUP_MOVE_DIST_M = 0.40   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
+STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前），可用 ~startup_move_speed 覆盖
+# 走不满目标距离时的处置门限：只有「几乎没动」才终止整个流程；
+# 差几厘米继续旋转+识图（相机视野能覆盖），打滑 1~2 cm 不该让整局报废
+STARTUP_MOVE_MIN_M = 0.05
+# 语音话术（按赛前公布的统一内容改 launch 参数即可，不必改源码）。
+# 播报期间车体必须静止，所以等待上限要略大于 tts_subscribe 的硬超时（默认 10 s），
+# 否则一旦网络卡顿，就可能出现「车已开动、喇叭才响」而丢语音分。
+SPEECH_START = '比赛开始'
+SPEECH_TARGET_FMT = '旋转靶为 %d 号，移动靶为 %d 号'
+SPEECH_TARGET_MARKER = '旋转靶为'
+SPEECH_END = '任务完成'
+SPEECH_WAIT_SEC = 11.0
 STARTUP_PHASE_BOOT = 'BOOT'
 STARTUP_PHASE_ROTATING = 'ROTATING'
 STARTUP_PHASE_ROTATED = 'ROTATED'
@@ -222,6 +233,23 @@ def _git_revision():
                 return fp.read().strip()[:7]
         except Exception:
             return 'unknown'
+
+def startup_map_pose(init_pose, moved_m, yaw_delta_deg):
+    """把「启动前进 + 启动旋转」补偿到初始位姿（地图系）。
+
+    init_pose 是任务开始时（前进、旋转之前）的机器人位姿 (x, y, yaw_deg)，
+    即 launch 里 initial_pose_* 的含义。前进沿当时的车头方向，按 init_pose[2]
+    投影到地图 x/y；旋转只改航向。两者都必须补：只补旋转会让 AMCL 初值
+    直接偏出前进距离（前进 0.40 m 就偏 0.40 m），容易导致去一号点时撞围挡。
+    """
+    x = float(init_pose[0])
+    y = float(init_pose[1])
+    yaw = float(init_pose[2])
+    rad = math.radians(yaw)
+    return [x + float(moved_m) * math.cos(rad),
+            y + float(moved_m) * math.sin(rad),
+            yaw + float(yaw_delta_deg)]
+
 
 def _aim_field(name, value):
     """统一字段格式：浮点 %+.3f，整数 %+d，其余按字符串，保证可解析"""
@@ -1161,6 +1189,15 @@ class navigation_demo():
             target = float(dist_m) / max(float(END_ODOM_DIST_SCALE), 0.001)
             x0 = self.odom_x
             y0 = self.odom_y
+            # 位移投影必须在地图/里程计系里做：ux/uy 是车体系方向，而 odom_x/odom_y
+            # 是里程计系坐标。起步航向非 0 时直接点乘会按 cos(yaw0) 低估位移
+            # （yaw0=90° 时几乎恒为 0，闭环会一直加速到超时或判停摆）。
+            yaw0 = self.odom_yaw
+            if yaw0 is None:
+                rospy.logwarn('[%s] 无 /odom 航向，位移投影按 yaw0=0 处理' % log_tag)
+                yaw0 = 0.0
+            wx = ux * math.cos(yaw0) - uy * math.sin(yaw0)
+            wy = ux * math.sin(yaw0) + uy * math.cos(yaw0)
             t_start = rospy.get_time()
             deadline = t_start + float(timeout)
             rate = rospy.Rate(20)
@@ -1171,7 +1208,7 @@ class navigation_demo():
                 if self.odom_x is None or self.odom_y is None:
                     break
                 now = rospy.get_time()
-                travelled = (self.odom_x - x0) * ux + (self.odom_y - y0) * uy
+                travelled = (self.odom_x - x0) * wx + (self.odom_y - y0) * wy
                 remaining = target - travelled
                 if remaining <= tol_m:
                     break
@@ -1339,7 +1376,8 @@ class navigation_demo():
             self.goto(goals[3])
             self.end()
             if AUTO_FLOW:
-                self.speak_and_wait('任务完成', marker='任务完成', timeout=20.0)
+                # 结束播报同样走参数与统一的等待上限（不超过 20 s 判停红线）
+                self.speak_and_wait(SPEECH_END, marker=SPEECH_END, timeout=SPEECH_WAIT_SEC)
             rospy.sleep(1)
         except Exception as exc:
             rospy.logerr('[第三靶] 开炮/收尾异常：%s' % exc)
@@ -1716,6 +1754,12 @@ if __name__ == '__main__':
     rospy.init_node('navigation_demo', anonymous=True)
     # 会话开头打印源码版本，便于把真机日志与仓库提交对上
     rospy.loginfo('[会话] navi.py 版本 %s（Git 提交）' % _git_revision())
+    # 语音话术与等待上限走参数：赛前公布统一话术后改 launch 即可，不必改源码
+    SPEECH_START = rospy.get_param('~speech_start', SPEECH_START)
+    SPEECH_TARGET_FMT = rospy.get_param('~speech_target_fmt', SPEECH_TARGET_FMT)
+    SPEECH_TARGET_MARKER = rospy.get_param('~speech_target_marker', SPEECH_TARGET_MARKER)
+    SPEECH_END = rospy.get_param('~speech_end', SPEECH_END)
+    SPEECH_WAIT_SEC = float(rospy.get_param('~speech_wait_sec', SPEECH_WAIT_SEC))
     goalListX = rospy.get_param('~goalListX', '2.0, 2.0,2.0')
     goalListY = rospy.get_param('~goalListY', '2.0, 4.0,2.0')
     goalListYaw = rospy.get_param('~goalListYaw', '0, 90.0,2.0')
@@ -1723,6 +1767,8 @@ if __name__ == '__main__':
     navi = navigation_demo()
     do_vision = VISION_ONLY and not NAV_ONLY
     do_startup_rotate = STARTUP_ROTATE_BEFORE_VISION and do_vision
+    # 启动前进实际走过的位移（未执行时为 0），用于补偿 /initialpose
+    moved = 0.0
     if do_vision:
         # ---- 任务启动闸门 ----
         # 底层驱动加载完成（navigation_demo 构造返回：炮机构串口已打开、
@@ -1737,18 +1783,45 @@ if __name__ == '__main__':
         except EOFError:
             rospy.logerr('[启动检查] 输入通道已关闭（未收到 1），小车保持停止，退出')
             sys.exit(1)
-        # 新启动行为：先向前直线行走 40 cm（/odom 位移闭环），到位后再旋转、再识别。
-        # 前进期间 /startup_phase 保持 BOOT，后续 ROTATING 期望 BOOT 的校验不受影响。
+        # 规则要求「比赛开始时须有明确语音播报」，且播报期间车体必须静止：
+        # 此处还没有发布过任何速度指令，正好满足。AUTO_FLOW 分支原先漏掉了这次播报。
+        if AUTO_FLOW:
+            # 先给 TTS 节点 2 s 连上来（launch 里是独立节点）；确实没有订阅者时直接跳过，
+            # 不然会白等到播报超时，白白吃掉 2 分钟赛程
+            conn_deadline = rospy.get_time() + 2.0
+            while (navi.arrive_pub.get_num_connections() == 0
+                   and rospy.get_time() < conn_deadline and not rospy.is_shutdown()):
+                rospy.sleep(0.1)
+            if navi.arrive_pub.get_num_connections() > 0:
+                spoken = navi.speak_and_wait(SPEECH_START, marker=SPEECH_START,
+                                             timeout=SPEECH_WAIT_SEC, wait_conn=0.0)
+            else:
+                spoken = False
+                rospy.logwarn('[启动播报] /voiceWords 无订阅者（TTS 节点未启动），跳过「%s」' % SPEECH_START)
+            if not spoken:
+                rospy.logwarn('[启动播报] 未确认「%s」播报完成（超时或失败），继续后续流程' % SPEECH_START)
+        # 新启动行为：先向前直线行走（距离/速度走参数，现场改 launch 即可），
+        # 到位后再旋转、再识别。前进期间 /startup_phase 保持 BOOT，
+        # 后续 ROTATING 期望 BOOT 的校验不受影响。
+        startup_move_dist = float(rospy.get_param('~startup_move_dist', STARTUP_MOVE_DIST_M))
+        startup_move_speed = float(rospy.get_param('~startup_move_speed', STARTUP_MOVE_SPEED))
+        rospy.loginfo('[启动前进] 目标 %.2f m，速度 %.2f m/s（参数 ~startup_move_dist / ~startup_move_speed）' % (
+         startup_move_dist, startup_move_speed))
         deadline = rospy.get_time() + 10.0
         while (navi.odom_x is None or navi.odom_y is None) and not rospy.is_shutdown() and rospy.get_time() < deadline:
             rospy.sleep(0.05)
         if navi.odom_x is None or navi.odom_y is None:
             rospy.logerr('[启动前进] 10 秒内未收到 /odom 位置反馈，取消后续流程')
             sys.exit(1)
-        moved = navi.move_by_odom(STARTUP_MOVE_SPEED, 0.0, STARTUP_MOVE_DIST_M, log_tag='启动前进')
-        if moved < STARTUP_MOVE_DIST_M - END_MOVE_TOL_M:
-            rospy.logerr('[启动前进] 未走完目标距离（实际 %.3f m），取消后续流程' % moved)
+        moved = navi.move_by_odom(startup_move_speed, 0.0, startup_move_dist, log_tag='启动前进')
+        if moved < STARTUP_MOVE_MIN_M:
+            # 只有「几乎没动」才终止：打滑 1~2 cm 就退出会让整局报废
+            rospy.logerr('[启动前进] 底盘几乎没有移动（实际 %.3f m < %.3f m），取消后续流程' % (
+             moved, STARTUP_MOVE_MIN_M))
             sys.exit(1)
+        if moved < startup_move_dist - END_MOVE_TOL_M:
+            rospy.logwarn('[启动前进] 未走满目标距离（实际 %.3f / 目标 %.3f m），继续旋转与识图' % (
+             moved, startup_move_dist))
     if do_startup_rotate:
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATING, expected=STARTUP_PHASE_BOOT):
             sys.exit(1)
@@ -1778,21 +1851,22 @@ if __name__ == '__main__':
         if not navi.apply_vision_targets(vision_data):
             rospy.logerr('识别结果无效，无法确定旋转靶/移动靶编号，终止流程')
             sys.exit(1)
-        target_speech = '旋转靶为 %d 号，移动靶为 %d 号' % (target_id1, target_id2)
-        announced = navi.speak_and_wait(target_speech, marker='旋转靶为', timeout=30.0)
+        target_speech = SPEECH_TARGET_FMT % (target_id1, target_id2)
+        announced = navi.speak_and_wait(target_speech, marker=SPEECH_TARGET_MARKER, timeout=SPEECH_WAIT_SEC)
         if not announced:
             rospy.logwarn('未确认靶位播报完成，继续执行打靶流程')
         else:
             rospy.loginfo('靶位播报完成，准备前往打靶点位')
     if str(rospy.get_param('~use_initial_pose', True)).lower() in ('true', '1', 'yes', 'on'):
-        start_pose = [float(rospy.get_param('~initial_pose_x', 0.0)),
+        init_pose = [float(rospy.get_param('~initial_pose_x', 0.0)),
          float(rospy.get_param('~initial_pose_y', 0.0)),
          float(rospy.get_param('~initial_pose_yaw', 0.0))]
         yaw_delta = navi.odom_yaw_delta_deg()
-        start_pose[2] += yaw_delta
+        # 前进位移与旋转增量都要补偿：只补旋转会让 AMCL 初值直接偏出 moved
+        start_pose = startup_map_pose(init_pose, moved, yaw_delta)
         navi.set_pose(start_pose)
-        rospy.loginfo('已发布初始位姿：x=%.2f y=%.2f yaw=%.1f（启动旋转补偿 %.1f 度）' % (
-         start_pose[0], start_pose[1], start_pose[2], yaw_delta))
+        rospy.loginfo('已发布初始位姿：x=%.2f y=%.2f yaw=%.1f（启动前进补偿 %.3f m，启动旋转补偿 %.1f 度）' % (
+         start_pose[0], start_pose[1], start_pose[2], moved, yaw_delta))
     deadline = rospy.get_time() + 15.0
     while not navi.amcl_ready and rospy.get_time() < deadline and not rospy.is_shutdown():
         rospy.sleep(0.2)
