@@ -32,6 +32,14 @@
       <param name="speech_end" value="任务完成"/>
       <param name="speech_wait_sec" value="11.0"/>
 
+      <!-- 识别播报后不再做开环定时 -90° 旋转：navi.py 默认 rotate_after_voice=True，
+           必须在这里显式关掉，否则与下方「不再原地旋转」的流程注释矛盾 -->
+      <param name="rotate_after_voice" value="false"/>
+
+      <!-- 单靶超时兜底：任一靶卡住超过此值就主动放弃该靶、转下一环节。
+           必须小于裁判「20 s 无状态变化」红线，否则被判停会让后续所有分归零 -->
+      <param name="target_timeout_sec" value="16.0"/>
+
       <!-- 识别与播报完成后直接前往打靶点位，不再做原地旋转 -->
   </node>
 </launch>

@@ -63,9 +63,12 @@ case3 = 255
 target_id1 = 255
 target_id2 = 255
 TIMEOUT = 20.0
-start_case0 = 0.0
-start_case1 = 0.0
-start_case2 = 0.0
+# 单靶超时兜底（秒）：任何一靶卡住都要在裁判「20 s 无状态变化」红线之前主动放弃，
+# 否则一旦被判停，后续到达分、打靶分、终点分全部归零；主动放弃只丢当前这一靶。
+TARGET_TIMEOUT_SEC = 16.0
+start_case0 = None
+start_case1 = None
+start_case2 = None
 VISION_ONLY = True
 VLM_TOPIC = '/usb_cam/image_raw'
 VLM_TIMEOUT = 20.0
@@ -182,6 +185,11 @@ AR2_JUMP_MAX_SPEED = 2.0
 AR2_JUMP_MAX_M = 0.25
 # 邻靶弹道安全检查：非目标靶方位角与瞄准方位角之差小于此值时禁止开火（2.6 m 处约 0.13 m）
 AR2_SAFE_ANGLE_RAD = 0.05
+# 跳变基准的失效条件（必须有）：车体转向会让同一目标在体坐标系里整体平移
+# （转 10°、2 m 外约 0.35 m > AR2_JUMP_MAX_M），丢帧后目标也可能走出跳变门限。
+# 若一直拿旧基准比较且拒帧不更新基准，后续真实帧会被永久判成 'jump' → 3 号靶卡死。
+AR2_PREV_TTL_SEC = 0.5
+AR2_REJECT_RUN_RESET = 3
 # 炮弹初速（m/s）：用于按实测距离动态换算飞行时间，替换原来固定的 AR2_FLIGHT_TIME。
 # 标定方法：实测「出膛到下靶」时间 t0，把本值改为 目标距离 / t0；改大则提前量变小。
 PROJECTILE_SPEED_MPS = 15.0
@@ -378,6 +386,9 @@ class navigation_demo():
         self._shoot_timer = None
         self._shoot_fields = ()
         self._finish_timer = None
+        # 转场/开炮序列执行中为 True：单靶超时兜底据此判断「正在换靶，不该计时」
+        self._transitioning = False
+        self._target_watchdog = None
         self._fine_tune_stall = 0
         self._fine_tune_last_err = None
         self.aim_enabled = True
@@ -386,8 +397,9 @@ class navigation_demo():
         self._t2_vx_n = 0
         self._t2_vx_t = None
         self._t2_samples = []
-        # 移动靶上一帧可信观测 (dx, t)，用于串号/误检的单帧跳变判断
+        # 移动靶上一帧可信观测 (dx, t) 与连续拒帧计数，用于串号/误检的单帧跳变判断
         self._ar2_prev = None
+        self._ar2_reject_run = 0
         self.startup_phase = STARTUP_PHASE_BOOT
         self.rotate_angle_done = None
         self.odom_yaw = None
@@ -923,6 +935,7 @@ class navigation_demo():
         self._t2_samples = []
         # 跳变基准也必须清空：不清会把上一靶的最后位置当成同一靶的上一帧
         self._ar2_prev = None
+        self._ar2_reject_run = 0
         return
 
     def estimate_t2_vx(self, dx, now, dist):
@@ -1041,21 +1054,43 @@ class navigation_demo():
           - 距离越界（宽门限 0.5~4.0 m，避免把真实靶距钉死在某一数值上误杀）；
           - 横向跳变按速度折算（2.0 m/s ≈ 靶最大速度 0.8 m/s 的 2.5 倍），
             帧率变慢不会误杀；另有绝对上限兜住帧间隔异常的情况。
-        基准只在「接受」的帧上更新，被拒的坏帧不会让下一帧好数据也判成跳变。
+        基准只在「接受」的帧上更新，坏帧不会把好帧也判成跳变。
+
+        死锁防护（必须有）：车体转向会让同一目标在体坐标系里整体平移
+        （转 10°、2 m 外约 0.35 m > AR2_JUMP_MAX_M），丢帧超过 AR2_PREV_TTL_SEC
+        后目标也可能走出跳变门限。此时若仍拿旧基准比较、而拒帧又不更新基准，
+        后续所有真实帧都会被拒 → 3 号靶永久卡在 REJECT_FRAME。
+        因此：基准过期、或连续拒满 AR2_REJECT_RUN_RESET 帧时，强制重置基准并接受本帧
+        （单帧被接受也不会直接开炮，还有 AR2_CONFIRM_FRAMES 兜着）。
         返回 (ok, reason)。
         """
         if not AR2_MIN_DIST_M <= dist <= AR2_MAX_DIST_M:
+            self._ar2_reject_run = 0
             return (False, 'dist')
         prev = self._ar2_prev
         if prev is None:
             self._ar2_prev = (dx, now)
+            self._ar2_reject_run = 0
             return (True, 'first')
         prev_dx, prev_t = prev
+        gap = now - prev_t
+        if gap > AR2_PREV_TTL_SEC:
+            # 断档太久：基准已无意义（目标在动、车体也可能转过向），重开后接受
+            self._ar2_prev = (dx, now)
+            self._ar2_reject_run = 0
+            return (True, 'stale_reset')
         jump = abs(dx - prev_dx)
-        dt = max(now - prev_t, 1e-3)
+        dt = max(gap, 1e-3)
         if jump > AR2_JUMP_MAX_M or jump / dt > AR2_JUMP_MAX_SPEED:
+            self._ar2_reject_run += 1
+            if self._ar2_reject_run >= AR2_REJECT_RUN_RESET:
+                # 连续多帧都对不上：更可能是转向/遮挡让基准失效，而不是连着误检
+                self._ar2_prev = (dx, now)
+                self._ar2_reject_run = 0
+                return (True, 'jump_reset')
             return (False, 'jump')
         self._ar2_prev = (dx, now)
+        self._ar2_reject_run = 0
         return (True, 'ok')
 
     def _ar2_blast_clear(self, markers, self_marker, aim_ang):
@@ -1072,7 +1107,9 @@ class navigation_demo():
             d = self._marker_range(m)
             if not AR2_MIN_DIST_M <= d <= AR2_MAX_DIST_M:
                 continue
-            ang = self._aim_bearing(AR_DX_SIGN * m.pose.pose.position.x, d)
+            # 与目标靶统一到炮口坐标系：目标用的是 ar_x_0 - AR2_AIM_OFFSET_M，
+            # 邻靶不减偏置的话，防误伤窗口左右各差 0.023 rad（1.5 m 处），一侧偏窄
+            ang = self._aim_bearing(AR_DX_SIGN * m.pose.pose.position.x - AR2_AIM_OFFSET_M, d)
             diff = abs(self._normalize_angle(ang - aim_ang))
             if diff <= AR2_SAFE_ANGLE_RAD and (blocker is None or diff < blocker[1]):
                 blocker = (m.id, diff, ang)
@@ -1312,42 +1349,56 @@ class navigation_demo():
              name, hex_str, cost, self._ser_err, exc))
             return False
 
-    def _shoot_sequence(self, event=None):
+    def _shoot_sequence(self, event=None, skip_fire=False):
         """开炮收尾序列：延迟 2 秒等底盘彻底停稳后开炮，再转场到后续目标点。
 
         由 oneshot Timer 触发，运行在 rospy 定时器线程而非 /object_position 回调线程，
         因此这里的 sleep / 阻塞式 goto 不会阻塞检测帧的消费。
+        skip_fire=True 供单靶超时兜底使用：不写炮串口，只做停车与转场。
         """
         global case
         global start_case1
         self._shoot_timer = None
-        self._stop_base()
-        self._fire('开炮', FIRE_CMD_SHOOT)
-        aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
-        rospy.sleep(0.15)
-        self._fire('上膛', FIRE_CMD_RELOAD)
-        self.goto(goals[4])
-        self.goto(goals[1])
-        rospy.sleep(1)
-        case = 1
-        start_case1 = rospy.get_time()
-        aim_next(STAGE_TARGET1_ALIGN, 'done')
+        self._transitioning = True
+        try:
+            self._stop_base()
+            if skip_fire:
+                aim_event(STAGE_TARGET1_ALIGN, 'SKIP_TIMEOUT', self._shoot_fields)
+            else:
+                self._fire('开炮', FIRE_CMD_SHOOT)
+                aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
+                rospy.sleep(0.15)
+                self._fire('上膛', FIRE_CMD_RELOAD)
+            self.goto(goals[4])
+            self.goto(goals[1])
+            rospy.sleep(1)
+            case = 1
+            start_case1 = rospy.get_time()
+            aim_next(STAGE_TARGET1_ALIGN, 'done')
+        finally:
+            self._transitioning = False
         return
 
-    def _target2_finish_sequence(self, event=None):
+    def _target2_finish_sequence(self, event=None, skip_fire=False):
         """第二靶（旋转靶）开炮与转场：在定时器线程执行，避免阻塞 /ar_pose_marker 回调。
 
         case 在触发帧内已置为 2，但两次导航共十余秒；若留在回调线程内执行，
         会阻塞订阅队列，后续 AR 帧堆积并被当作实时数据使用。
+        skip_fire=True 供单靶超时兜底使用：不写炮串口，只做转场。
         """
+        global start_case2
         self._finish_timer = None
+        self._transitioning = True
         try:
-            # 触发帧内已 _stop_base() 停稳（且 aim_enabled=False 后无新速度指令），
-            # 这里再停一次等于多等 0.25 s，旋转靶会多转过约 6°，开火时机对不上
-            rospy.sleep(AR1_FIRE_DELAY_SEC)
-            self._fire('开炮', FIRE_CMD_SHOOT)
-            rospy.sleep(AR1_RELOAD_DELAY_SEC)
-            self._fire('上膛', FIRE_CMD_RELOAD)
+            if skip_fire:
+                aim_event(STAGE_TARGET2_ALIGN, 'SKIP_TIMEOUT', ())
+            else:
+                # 触发帧内已 _stop_base() 停稳（且 aim_enabled=False 后无新速度指令），
+                # 这里再停一次等于多等 0.25 s，旋转靶会多转过约 6°，开火时机对不上
+                rospy.sleep(AR1_FIRE_DELAY_SEC)
+                self._fire('开炮', FIRE_CMD_SHOOT)
+                rospy.sleep(AR1_RELOAD_DELAY_SEC)
+                self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
             self.goto(goals[5])
             self.goto(goals[2])
@@ -1361,18 +1412,28 @@ class navigation_demo():
             self._fine_tune_last_err = None
             self.reset_t2_track()
             self.aim_enabled = True
+            # 第三靶的计时从「转场到位、开始瞄准」算起，不能把这段导航算进去
+            start_case2 = rospy.get_time()
+            self._transitioning = False
         return
 
-    def _target3_finish_sequence(self, event=None):
-        """第三靶（移动靶）开炮与收尾：同样放定时器线程，开炮后不再占用 AR 回调。"""
+    def _target3_finish_sequence(self, event=None, skip_fire=False):
+        """第三靶（移动靶）开炮与收尾：同样放定时器线程，开炮后不再占用 AR 回调。
+
+        skip_fire=True 供单靶超时兜底使用：不写炮串口，只停车 + 终点导航。
+        """
         self._finish_timer = None
+        self._transitioning = True
         try:
-            # 同上：触发帧已停稳，重复停车会让实际出膛时刻比 lead_sec 里的
-            # AR2_STOP_DELAY_SEC 再多 0.25 s，提前量直接偏出弹道
-            rospy.sleep(AR2_FIRE_DELAY_SEC)
-            self._fire('开炮', FIRE_CMD_SHOOT)
-            rospy.sleep(AR2_RELOAD_DELAY_SEC)
-            self._fire('上膛', FIRE_CMD_RELOAD)
+            if skip_fire:
+                aim_event(STAGE_TARGET3_ALIGN, 'SKIP_TIMEOUT', ())
+            else:
+                # 同上：触发帧已停稳，重复停车会让实际出膛时刻比 lead_sec 里的
+                # AR2_STOP_DELAY_SEC 再多 0.25 s，提前量直接偏出弹道
+                rospy.sleep(AR2_FIRE_DELAY_SEC)
+                self._fire('开炮', FIRE_CMD_SHOOT)
+                rospy.sleep(AR2_RELOAD_DELAY_SEC)
+                self._fire('上膛', FIRE_CMD_RELOAD)
             self.goto(goals[3])
             self.end()
             if AUTO_FLOW:
@@ -1381,6 +1442,56 @@ class navigation_demo():
             rospy.sleep(1)
         except Exception as exc:
             rospy.logerr('[第三靶] 开炮/收尾异常：%s' % exc)
+        finally:
+            self._transitioning = False
+        return
+
+    def start_target_watchdog(self):
+        """启动单靶超时兜底：2 Hz 检查当前靶耗时，超限就放弃该靶、转下一环节。
+
+        为什么必须有：任何一靶卡住（丢帧、底盘卡死区、识别串号）都会一路耗到裁判的
+        「20 s 无状态变化」红线，一旦被判停，后续到达分、打靶分、终点分全部归零。
+        主动放弃只丢当前这一靶的 15 分，其余分数保住。
+        """
+        if self._target_watchdog is not None:
+            return
+        self._target_watchdog = rospy.Timer(rospy.Duration(0.5), self._target_watchdog_cb)
+        rospy.loginfo('[超时兜底] 单靶上限 %.1f s（参数 ~target_timeout_sec）' % TARGET_TIMEOUT_SEC)
+        return
+
+    def _target_watchdog_cb(self, event=None):
+        global case
+        # 转场/开炮序列执行中、或瞄准被显式关闭时，计时没有意义
+        if self._transitioning or not self.aim_enabled:
+            return
+        if self._shoot_timer is not None or self._finish_timer is not None:
+            return
+        began = {0: start_case0, 1: start_case1, 2: start_case2}.get(case)
+        if began is None:
+            return
+        elapsed = rospy.get_time() - began
+        if elapsed < TARGET_TIMEOUT_SEC:
+            return
+        rospy.logwarn('[超时兜底] case=%d 已耗时 %.1f s（上限 %.1f s），放弃本靶并转下一环节；'
+                      '本靶不打，后续到达分/终点分保留' % (case, elapsed, TARGET_TIMEOUT_SEC))
+        self._transitioning = True
+        try:
+            if case == 0:
+                # 关掉固定靶回调，否则转场导航期间它还会继续发转向指令
+                self.find_cb_executed = True
+                self._shoot_sequence(skip_fire=True)
+            elif case == 1:
+                # 与正常开炮路径一致：先关瞄准，避免转场途中继续用旧位姿转向；
+                # _target2_finish_sequence 的 finally 会重新打开并重置靶3 计时
+                self.aim_enabled = False
+                case = 2
+                self._target2_finish_sequence(skip_fire=True)
+            else:
+                self.aim_enabled = False
+                case = 3
+                self._target3_finish_sequence(skip_fire=True)
+        finally:
+            self._transitioning = False
         return
 
     def ar_cb(self, data):
@@ -1559,6 +1670,8 @@ class navigation_demo():
                     else:
                         self._aim_hits = 0
                         wz = self._turn_odom_rad(aim_ang, max_speed=AIM_ROTATE_SPEED, tol_deg=AR_AIM_TURN_TOL_DEG, rate_hz=AR_AIM_TURN_RATE_HZ)
+                        # 转向会整体平移横向偏差（2 m 处 1° ≈ 0.035 m），旧跳变基准立即失效
+                        self._ar2_prev = None
                         aim_report(STAGE_TARGET3_ALIGN, 'ar2', 'FINE_TUNE', fields + (('wz', wz),))
 
             return
@@ -1760,11 +1873,14 @@ if __name__ == '__main__':
     SPEECH_TARGET_MARKER = rospy.get_param('~speech_target_marker', SPEECH_TARGET_MARKER)
     SPEECH_END = rospy.get_param('~speech_end', SPEECH_END)
     SPEECH_WAIT_SEC = float(rospy.get_param('~speech_wait_sec', SPEECH_WAIT_SEC))
+    TARGET_TIMEOUT_SEC = float(rospy.get_param('~target_timeout_sec', TARGET_TIMEOUT_SEC))
     goalListX = rospy.get_param('~goalListX', '2.0, 2.0,2.0')
     goalListY = rospy.get_param('~goalListY', '2.0, 4.0,2.0')
     goalListYaw = rospy.get_param('~goalListYaw', '0, 90.0,2.0')
     goals = [[float(x), float(y), float(yaw)] for x, y, yaw in zip(goalListX.split(','), goalListY.split(','), goalListYaw.split(','))]
     navi = navigation_demo()
+    # 单靶超时兜底：先起来，case 进入 0/1/2 后才真正开始计时
+    navi.start_target_watchdog()
     do_vision = VISION_ONLY and not NAV_ONLY
     do_startup_rotate = STARTUP_ROTATE_BEFORE_VISION and do_vision
     # 启动前进实际走过的位移（未执行时为 0），用于补偿 /initialpose
@@ -1964,7 +2080,7 @@ if __name__ == '__main__':
     if navi.goto(goals[0]):
         rospy.sleep(1)
         case = 0
-        start_case0 = 0.0
+        start_case0 = rospy.get_time()
     elif NAV_ONLY:
         rospy.logerr('固定点位导航失败（先确认初始位姿与障碍物）')
     else:

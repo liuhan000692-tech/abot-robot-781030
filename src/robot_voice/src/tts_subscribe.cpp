@@ -3,17 +3,25 @@
 #include <cstdlib>
 #include <iostream>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <ros/ros.h>
 #include <std_msgs/String.h>
 
 // Edge-TTS 在线合成，非常自然女声。
-// 关键约束：整条「合成 + 播放」管道必须带硬超时。断网时 edge-tts 可能长时间卡在
-// 建连/重试上，不设上限会一直占着回调线程；上游 speak_and_wait 超时后车就开走了，
-// 之后喇叭才出声 → 变成「边走边播」，按规则直接不得语音分。
-// 需要彻底离线时，可在此处改为播放本地预录音频（edge-tts 合成好存盘），不再依赖网络。
+//
+// 两个必须的生产环境约束：
+//  1) 整条「合成 + 播放」管道带硬超时。断网时 edge-tts 可能长时间卡在建连/重试，
+//     不设上限会一直占着回调线程；上游 speak_and_wait 超时后车就开走了，之后喇叭
+//     才出声 → 变成「边走边播」，按规则直接不得语音分。
+//  2) 先合成到临时文件再播放。直接把 edge-tts 的输出通过管道喂给 mpv，mpv 初始化
+//     音频设备期间会丢掉开头一小段（实测「比赛开始」被吞成「开始」）。落盘后 mpv
+//     拿到的是完整文件，起播不会截头。
+//
+// 需要彻底离线时，可把 speak() 换成播放本地预录音频（edge-tts 事先合成好入库），
+// 不再依赖网络。
 
-static double g_timeout_sec = 10.0;
+static double g_timeout_sec = 8.0;
 
 // 单引号包裹的 shell 转义：文本中的 ' " ` $ \ 都不会被 sh 解释
 static std::string shell_quote(const std::string& s)
@@ -33,12 +41,18 @@ static std::string shell_quote(const std::string& s)
 // 返回 std::system 的等待状态（0 = 合成+播放正常结束）；需用 exit_code_of 取真实退出码
 int speak(const std::string& text, double timeout_sec)
 {
+    std::ostringstream name;
+    name << "/tmp/tts_edge_" << static_cast<long>(getpid()) << ".mp3";
+    const std::string media = name.str();
+
     std::string pipeline =
         "edge-tts --text " + shell_quote(text) +
         " --voice zh-CN-XiaoxiaoNeural"
         " --rate=+10% "          // 语速稍快一点
         " --volume=+0% "
-        "2>/dev/null | mpv - --no-video --quiet";
+        " --write-media " + shell_quote(media) +
+        " 2>/dev/null && mpv " + shell_quote(media) + " --no-video --quiet"
+        "; rm -f " + shell_quote(media);
 
     std::ostringstream cmd;
     // -k 2：先 TERM 整条管道（超时会连子进程组一起发信号），2 s 后仍不退则 KILL
@@ -86,15 +100,16 @@ int main(int argc, char** argv)
     ros::NodeHandle nh;
     ros::NodeHandle pnh("~");
 
-    // 与 navi.py 的 ~speech_wait_sec（默认 11 s）配套：硬超时必须更短，
-    // 否则会出现上游已继续执行、子进程仍在出声
-    pnh.param("tts_timeout", g_timeout_sec, 10.0);
+    // 与 navi.py 的 ~speech_wait_sec（默认 11 s）配套：必须满足
+    // tts_timeout + kill 宽限(2 s) < speech_wait_sec，否则会出现上游已继续执行、
+    // 子进程仍在出声（边走边播）
+    pnh.param("tts_timeout", g_timeout_sec, 8.0);
     if (g_timeout_sec < 3.0)
     {
         ROS_WARN("tts_timeout=%.1f 过小，按 3.0 s 处理", g_timeout_sec);
         g_timeout_sec = 3.0;
     }
-    ROS_INFO("TTS 硬超时: %.1f s", g_timeout_sec);
+    ROS_INFO("TTS 硬超时: %.1f s（含 2 s SIGKILL 宽限）", g_timeout_sec);
 
     g_tts_done_pub = nh.advertise<std_msgs::String>("tts_done", 10);
     ros::Subscriber sub = nh.subscribe("voiceWords", 10, callback);
