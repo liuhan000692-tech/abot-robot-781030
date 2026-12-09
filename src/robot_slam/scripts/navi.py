@@ -101,7 +101,12 @@ AR_DX_SIGN = 1.0
 AR1_FIRE_TOL_M = 0.025
 AR2_FIRE_TOL_M = 0.04
 AR1_AIM_OFFSET_M = -0.035
-AR1_FIRE_DELAY_SEC = 0.5
+# 降级开火上限：细调停滞（stall>=AIM_FINE_TUNE_MAX_STALL）后，只允许残余误差 ≤ 此值时开火。
+# 原逻辑 stall 满 6 帧就以 0.025~0.20 m 的任意残差强行开炮，等于 10~19 cm 盲打（必空）。
+AR1_DEGRADED_FIRE_MAX_M = 0.05
+# 触发帧内已调用 _stop_base() 停稳，这里的延迟是「停稳 → 写串口」的真实间隔，
+# 不再叠加收尾序列里的第二次 _stop_base()（原链路实际比标称值多 0.25 s）。
+AR1_FIRE_DELAY_SEC = 0.2
 AR1_RELOAD_DELAY_SEC = 0.5
 AR1_TRANSITION_DELAY_SEC = 2.0
 AR1_POST_NAV_DELAY_SEC = 1.0
@@ -109,8 +114,10 @@ AIM_ORBIT_WINDOW = 18.0
 AIM_ORBIT_MIN_SAMPLES = 6
 AIM_ORBIT_MIN_RADIUS = 0.03
 AIM_ORBIT_MAX_RADIUS = 0.6
-AIM_ORBIT_MIN_COVERAGE = 0.8
-AIM_ORBIT_MAX_WAIT = 20.0
+# 覆盖率门限：椭圆拟合对半圈弧段已足够准，0.8 圈意味着等 11~14 s，
+# 在 2 分钟赛程里会把后两靶的时间挤掉（原值 0.8 / 20 s）。
+AIM_ORBIT_MIN_COVERAGE = 0.5
+AIM_ORBIT_MAX_WAIT = 12.0
 AIM_ORBIT_EARLY_CORRECT_M = 0.05
 AIM_ORBIT_STATIC_MAX_RADIUS = 0.015
 AIM_FINE_TUNE_MIN_WZ = 0.2
@@ -145,21 +152,33 @@ AR_AIM_TURN_RATE_HZ = 40.0
 AR_AIM_TURN_TOL_DEG = 0.4
 AIM_FINE_TUNE_MAX_STALL = 6
 AIM_FINE_TUNE_PROGRESS_M = 0.002
-AR2_CONFIRM_FRAMES = 1
+# 单帧串号/误检直接开炮会误伤邻靶：至少两帧连续确认才允许开火
+AR2_CONFIRM_FRAMES = 2
 AR2_LEAD_ENABLE = True
 AR2_STOP_DELAY_SEC = 0.25
-AR2_FIRE_DELAY_SEC = 0.3
+# 与 AR1 同理：触发帧已停稳，收尾序列不再重复 _stop_base()，
+# 此值即「停稳 → 写串口」的真实间隔，提前量公式按同一链路计算才不会再少算 0.25 s
+AR2_FIRE_DELAY_SEC = 0.15
 AR2_RELOAD_DELAY_SEC = 0.8
 AR2_FLIGHT_TIME = 0.1
 AR2_LEAD_TOTAL_SEC = AR2_STOP_DELAY_SEC + AR2_FIRE_DELAY_SEC + AR2_FLIGHT_TIME
-AR2_LEAD_MAX_M = 0.15
+AR2_LEAD_MAX_M = 0.10
+# 移动靶单帧可信度门限：距离只挡明显异常（宽门限，避免把真实靶距钉死在某一值上误杀）；
+# 横向跳变按速度折算（2.0 m/s ≈ 靶最大速度 0.8 m/s 的 2.5 倍），帧率变化不会误杀。
+AR2_MIN_DIST_M = 0.5
+AR2_MAX_DIST_M = 4.0
+AR2_JUMP_MAX_SPEED = 2.0
+AR2_JUMP_MAX_M = 0.25
+# 邻靶弹道安全检查：非目标靶方位角与瞄准方位角之差小于此值时禁止开火（2.6 m 处约 0.13 m）
+AR2_SAFE_ANGLE_RAD = 0.05
 # 炮弹初速（m/s）：用于按实测距离动态换算飞行时间，替换原来固定的 AR2_FLIGHT_TIME。
 # 标定方法：实测「出膛到下靶」时间 t0，把本值改为 目标距离 / t0；改大则提前量变小。
 PROJECTILE_SPEED_MPS = 15.0
 # 移动靶速度估计：短窗 + 指数衰减权重，避免 2.5 s 窗口跨越往复拐点把正反速度抵消。
 AR2_VX_WINDOW_SEC = 1.0
 AR2_VX_DECAY_TAU = 0.35
-AR2_VX_HOLD_SEC = 1.5
+# 过期速度保持时间：1.5 s 会让拐点掉头后仍按旧方向算提前量，把炮口拉偏到邻靶上
+AR2_VX_HOLD_SEC = 0.3
 AR2_VX_MAX = 0.8
 AR2_VX_MIN_SAMPLES = 2
 AR2_AIM_OFFSET_M = -0.035
@@ -339,6 +358,8 @@ class navigation_demo():
         self._t2_vx_n = 0
         self._t2_vx_t = None
         self._t2_samples = []
+        # 移动靶上一帧可信观测 (dx, t)，用于串号/误检的单帧跳变判断
+        self._ar2_prev = None
         self.startup_phase = STARTUP_PHASE_BOOT
         self.rotate_angle_done = None
         self.odom_yaw = None
@@ -872,6 +893,8 @@ class navigation_demo():
         self._t2_vx_n = 0
         self._t2_vx_t = None
         self._t2_samples = []
+        # 跳变基准也必须清空：不清会把上一靶的最后位置当成同一靶的上一帧
+        self._ar2_prev = None
         return
 
     def estimate_t2_vx(self, dx, now, dist):
@@ -982,6 +1005,50 @@ class navigation_demo():
             return (dx, dist, False, orb)
         return (
          dx, dist, orb['n'] >= AIM_ORBIT_MIN_SAMPLES, orb)
+
+    def _ar2_frame_ok(self, dx, dist, now):
+        """移动靶单帧可信度：滤掉远景误检与 ID 串号造成的横向跳变。
+
+        只剔除「明显不合理」的帧，不替代识别质量本身：
+          - 距离越界（宽门限 0.5~4.0 m，避免把真实靶距钉死在某一数值上误杀）；
+          - 横向跳变按速度折算（2.0 m/s ≈ 靶最大速度 0.8 m/s 的 2.5 倍），
+            帧率变慢不会误杀；另有绝对上限兜住帧间隔异常的情况。
+        基准只在「接受」的帧上更新，被拒的坏帧不会让下一帧好数据也判成跳变。
+        返回 (ok, reason)。
+        """
+        if not AR2_MIN_DIST_M <= dist <= AR2_MAX_DIST_M:
+            return (False, 'dist')
+        prev = self._ar2_prev
+        if prev is None:
+            self._ar2_prev = (dx, now)
+            return (True, 'first')
+        prev_dx, prev_t = prev
+        jump = abs(dx - prev_dx)
+        dt = max(now - prev_t, 1e-3)
+        if jump > AR2_JUMP_MAX_M or jump / dt > AR2_JUMP_MAX_SPEED:
+            return (False, 'jump')
+        self._ar2_prev = (dx, now)
+        return (True, 'ok')
+
+    def _ar2_blast_clear(self, markers, self_marker, aim_ang):
+        """开火前的邻靶弹道检查：命中方位附近若还有非目标靶，则不许开火。
+
+        只比较方位角，不比较横向米数——同样 0.12 m 的横向偏差在 1 m 和 3 m 处
+        对应的角度差差三倍，拿米数比会把远处邻靶误判成安全。
+        返回 (clear, blocker)；blocker 为 (id, 方位差 rad, 方位角 rad)，取最近的那个。
+        """
+        blocker = None
+        for m in markers:
+            if m is self_marker or m.id == target_id2:
+                continue
+            d = self._marker_range(m)
+            if not AR2_MIN_DIST_M <= d <= AR2_MAX_DIST_M:
+                continue
+            ang = self._aim_bearing(AR_DX_SIGN * m.pose.pose.position.x, d)
+            diff = abs(self._normalize_angle(ang - aim_ang))
+            if diff <= AR2_SAFE_ANGLE_RAD and (blocker is None or diff < blocker[1]):
+                blocker = (m.id, diff, ang)
+        return (blocker is None, blocker)
 
     def wait_pose_stable(self, window=STARTUP_STABLE_WINDOW, max_delta_deg=STARTUP_STABLE_DELTA_DEG, timeout=3.0):
         """在 window 时间内航向变化小于阈值，才认为姿态稳定"""
@@ -1238,7 +1305,8 @@ class navigation_demo():
         """
         self._finish_timer = None
         try:
-            self._stop_base()
+            # 触发帧内已 _stop_base() 停稳（且 aim_enabled=False 后无新速度指令），
+            # 这里再停一次等于多等 0.25 s，旋转靶会多转过约 6°，开火时机对不上
             rospy.sleep(AR1_FIRE_DELAY_SEC)
             self._fire('开炮', FIRE_CMD_SHOOT)
             rospy.sleep(AR1_RELOAD_DELAY_SEC)
@@ -1262,7 +1330,8 @@ class navigation_demo():
         """第三靶（移动靶）开炮与收尾：同样放定时器线程，开炮后不再占用 AR 回调。"""
         self._finish_timer = None
         try:
-            self._stop_base()
+            # 同上：触发帧已停稳，重复停车会让实际出膛时刻比 lead_sec 里的
+            # AR2_STOP_DELAY_SEC 再多 0.25 s，提前量直接偏出弹道
             rospy.sleep(AR2_FIRE_DELAY_SEC)
             self._fire('开炮', FIRE_CMD_SHOOT)
             rospy.sleep(AR2_RELOAD_DELAY_SEC)
@@ -1317,7 +1386,11 @@ class navigation_demo():
                     else:
                         self._fine_tune_stall = 0
                         self._fine_tune_last_err = None
-                    aim_saturated = in_fine_zone and can_fire and self._fine_tune_stall >= AIM_FINE_TUNE_MAX_STALL
+                    # 降级开火只允许在残余误差 ≤ AR1_DEGRADED_FIRE_MAX_M 时使用：
+                    # 停滞满帧但残差仍大，说明底盘卡在死区或圆心估计在抖，此时开炮必空
+                    aim_stalled = in_fine_zone and can_fire and self._fine_tune_stall >= AIM_FINE_TUNE_MAX_STALL
+                    aim_saturated = aim_stalled and aim_dx_abs <= AR1_DEGRADED_FIRE_MAX_M
+                    aim_refused = aim_stalled and aim_dx_abs > AR1_DEGRADED_FIRE_MAX_M
                     gate_y = ar_y_0
                     if orb['valid'] and orb['center_dy'] is not None:
                         gate_y = orb['center_dy']
@@ -1352,6 +1425,14 @@ class navigation_demo():
                         self._aim_hits = 0
                         self._stop_base()
                         aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'COLLECT', fields)
+                    elif aim_refused:
+                        # 停滞但残差过大：拒绝开火，继续闭环细调，并重置停滞计数重新累计，
+                        # 避免每帧都走同一条告警却始终不开炮
+                        self._aim_hits = 0
+                        self._fine_tune_stall = 0
+                        wz = self._turn_odom_rad(aim_ang, max_speed=AIM_ROTATE_SPEED, tol_deg=AR_AIM_TURN_TOL_DEG, rate_hz=AR_AIM_TURN_RATE_HZ)
+                        aim_report(STAGE_TARGET2_ALIGN, 'ar1', 'NO_FIRE_RESIDUAL',
+                                   fields + (('degraded_cap', AR1_DEGRADED_FIRE_MAX_M), ('wz', wz)))
                     elif aim_dx_abs <= AR1_FIRE_TOL_M or aim_saturated:
                         self._stop_base()
                         self._aim_hits += 1
@@ -1373,7 +1454,7 @@ class navigation_demo():
                         self._finish_timer = rospy.Timer(rospy.Duration(0.01), self._target2_finish_sequence, oneshot=True)
                         # case 已在本帧循环内改为 2，而本帧 AR 数据是十余秒前（上面两次 goto）
                         # 的旧观测；若继续遍历本帧剩余 marker，会立即进入 target3 分支并用旧位姿
-                        # 判定，AR2_CONFIRM_FRAMES=1 只需一帧即可开炮，导致车未到位就误开炮。
+                        # 判定并累计确认帧，导致车未到位就误开炮。
                         # 结束本次回调，第三靶必须等新一帧 AR 数据。
                         return
                     else:
@@ -1383,6 +1464,16 @@ class navigation_demo():
                 if marker.id == target_id2 and case == 2:
                     ar_x_0 = AR_DX_SIGN * marker.pose.pose.position.x
                     aim_dist = self._marker_range(marker)
+                    ok_frame, why = self._ar2_frame_ok(ar_x_0, aim_dist, cur_t)
+                    if not ok_frame:
+                        # 不可信帧既不参与速度估计也不累计开火确认，否则单帧串号会直接开炮。
+                        # 这里只发一帧零速（不发 _stop_base 的 5 帧），避免拒帧时阻塞回调 0.25 s
+                        self._aim_hits = 0
+                        self.pub.publish(Twist())
+                        aim_report(STAGE_TARGET3_ALIGN, 'ar2', 'REJECT_FRAME', (
+                            ('dx', ar_x_0), ('dist', aim_dist), ('why', why),
+                            ('dist_min', AR2_MIN_DIST_M), ('dist_max', AR2_MAX_DIST_M)))
+                        continue
                     vx, vx_n, vx_held = self.estimate_t2_vx(ar_x_0, cur_t, aim_dist)
                     lead = 0.0
                     # 飞行时间按实测距离动态换算（不低于原固定值，避免提前量反而变小）
@@ -1403,6 +1494,17 @@ class navigation_demo():
                      (
                       'fire_tol', AR2_FIRE_TOL_M), ('sign', AR_DX_SIGN))
                     if ar_x_0_abs <= AR2_FIRE_TOL_M:
+                        clear, blocker = self._ar2_blast_clear(data.markers, marker, aim_ang)
+                        if not clear:
+                            # 导弹道方向还有非目标靶：挂起开火，等错开后重新确认
+                            self._aim_hits = 0
+                            self.pub.publish(Twist())
+                            aim_report(STAGE_TARGET3_ALIGN, 'ar2', 'WAIT_CLEAR', fields + (
+                                ('blocker_id', blocker[0]),
+                                ('blocker_deg', math.degrees(blocker[2])),
+                                ('blocker_diff_deg', math.degrees(blocker[1])),
+                                ('clear_deg', math.degrees(AR2_SAFE_ANGLE_RAD))))
+                            continue
                         self._stop_base()
                         self._aim_hits += 1
                         if self._aim_hits < AR2_CONFIRM_FRAMES:
