@@ -18,9 +18,10 @@
       <param name="startup_settle_time" value="1.0"/>
 
       <!-- 启动前进：现场按抓图（abot_vlm/temp/vl_now.jpg）微调距离，不必改源码。
+           0.60 m = 原 0.40 m 的 +50%（车体再多走 20 cm），题卡在画面里会比原来大约 1.5 倍。
            标定标准：题卡居中、占画面宽 50%~75%、小字不裁边，且车体与围挡留 ≥15 cm。
            速度 0.25~0.30 m/s 可省 1.5~2 s，但需台架确认不打滑、停车不过冲后再改。 -->
-      <param name="startup_move_dist" value="0.40"/>
+      <param name="startup_move_dist" value="0.60"/>
       <param name="startup_move_speed" value="0.15"/>
 
       <!-- 语音话术：按赛前公布的统一内容逐字修改，内容错误不得分。

@@ -88,9 +88,9 @@ STARTUP_ROTATE_RETRIES = 2
 STARTUP_SETTLE_TIME = 1.0
 STARTUP_STABLE_WINDOW = 0.4
 STARTUP_STABLE_DELTA_DEG = 0.5
-# 启动行为（识别前）：先向前直线行走 40 cm，到位后再旋转自身角度、再开始图片识别。
+# 启动行为（识别前）：先向前直线行走 60 cm，到位后再旋转自身角度、再开始图片识别。
 # 前进用 /odom 位移闭环（复用 move_by_odom），不改变启动阶段状态机与后续流程。
-STARTUP_MOVE_DIST_M = 0.40   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
+STARTUP_MOVE_DIST_M = 0.60   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
 STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前），可用 ~startup_move_speed 覆盖
 # 走不满目标距离时的处置门限：只有「几乎没动」才终止整个流程；
 # 差几厘米继续旋转+识图（相机视野能覆盖），打滑 1~2 cm 不该让整局报废
@@ -248,7 +248,7 @@ def startup_map_pose(init_pose, moved_m, yaw_delta_deg):
     init_pose 是任务开始时（前进、旋转之前）的机器人位姿 (x, y, yaw_deg)，
     即 launch 里 initial_pose_* 的含义。前进沿当时的车头方向，按 init_pose[2]
     投影到地图 x/y；旋转只改航向。两者都必须补：只补旋转会让 AMCL 初值
-    直接偏出前进距离（前进 0.40 m 就偏 0.40 m），容易导致去一号点时撞围挡。
+    直接偏出前进距离（前进 0.60 m 就偏 0.60 m），容易导致去一号点时撞围挡。
     """
     x = float(init_pose[0])
     y = float(init_pose[1])
@@ -1889,7 +1889,7 @@ if __name__ == '__main__':
         # ---- 任务启动闸门 ----
         # 底层驱动加载完成（navigation_demo 构造返回：炮机构串口已打开、
         # move_base 服务已连接、/odom 与相机等话题订阅已建立）后，显示提示并等待输入。
-        # 仅输入 1 才触发任务流程（前进 40 cm -> 旋转 -> 大模型识别 -> 后续打靶）；
+        # 仅输入 1 才触发任务流程（前进 60 cm -> 旋转 -> 大模型识别 -> 后续打靶）；
         # 输入其它内容则继续等待，小车保持停止（此前未发布过任何速度指令）。
         rospy.loginfo('[启动检查] 底层驱动加载完成，等待启动指令')
         try:
