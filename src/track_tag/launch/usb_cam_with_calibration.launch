@@ -1,13 +1,10 @@
 <launch>
   <node name="usb_cam" pkg="usb_cam" type="usb_cam_node" output="screen" >
     <param name="video_device" value="/dev/video0" />
-    <!-- 高帧率采集：720p60 只能用 MJPG，YUYV 在 720p 仅 9fps -->
-    <param name="image_width" value="1280" />
-    <param name="image_height" value="720" />
-    <param name="pixel_format" value="mjpeg" />
-    <param name="framerate" value="60" />
+    <param name="image_width" value="640" />
+    <param name="image_height" value="480" />
+    <param name="pixel_format" value="yuyv" />
     <param name="camera_frame_id" value="usb_cam" />
-    <param name="camera_name" value="usb_cam" />
     <param name="io_method" value="mmap"/>
     <param name="camera_info_url" type="string" value="file://$(find track_tag)/camera_calibration.yaml"/>
   </node>
