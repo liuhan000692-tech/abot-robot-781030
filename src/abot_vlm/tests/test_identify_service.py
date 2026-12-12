@@ -10,6 +10,8 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.abspath(os.path.join(TESTS_DIR, '..', 'scripts'))
@@ -242,6 +244,56 @@ class TestSaveResult(unittest.TestCase):
         json.loads(text)
         self.assertIn('还剩几个苹果', text)
         self.assertIn('火焰', text)
+
+
+@requires_ros
+class TestRequestModelRetry(unittest.TestCase):
+    """重试策略：超时不重试（避免叠加吃满时间预算），快速失败才重试。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.img = os.path.join(self._tmp.name, 'img.jpg')
+        with open(self.img, 'wb') as fp:
+            fp.write(b'\xff\xd8fake-jpeg')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _make_client(self, error):
+        holder = {'calls': 0}
+
+        def create(**_kwargs):
+            holder['calls'] += 1
+            raise error
+
+        client = SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(create=create)))
+        return client, holder
+
+    def test_timeout_stops_after_first_attempt(self):
+        client, holder = self._make_client(TimeoutError('Request timed out.'))
+        with mock.patch.object(service.rospy, 'sleep', return_value=None):
+            raw, err = service.request_model(client, 'm', self.img, 0.5, 3)
+        self.assertEqual(raw, '')
+        self.assertEqual(holder['calls'], 1)
+        self.assertIn('timed out', err)
+
+    def test_fast_failure_is_retried(self):
+        client, holder = self._make_client(ConnectionError('connection reset by peer'))
+        with mock.patch.object(service.rospy, 'sleep', return_value=None):
+            _raw, err = service.request_model(client, 'm', self.img, 0.5, 3)
+        self.assertEqual(holder['calls'], 3)
+        self.assertIn('connection reset', err)
+
+    def test_timeout_can_be_retried_when_allowed(self):
+        client, holder = self._make_client(TimeoutError('Request timed out.'))
+        with mock.patch.object(service.rospy, 'sleep', return_value=None):
+            service.request_model(client, 'm', self.img, 0.5, 2, retry_on_timeout=True)
+        self.assertEqual(holder['calls'], 2)
+
+    def test_default_timeout_covers_measured_latency(self):
+        """实测 8.0~11.3 s，默认超时必须留有余量，否则会稳定超时。"""
+        self.assertGreaterEqual(service.MODEL_TIMEOUT_SEC, 12.0)
 
 
 if __name__ == '__main__':

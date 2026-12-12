@@ -86,6 +86,12 @@ PROMPT = (
 
 DEFAULT_MODEL = 'doubao-seed-2-1-pro-260915'
 
+# 模型单次请求超时：本机实测一次完整请求（52 KB 图片 + 本提示词）8.0 / 10.1 / 11.3 s，
+# 15 s 留出抖动余量。超时不重试，保证单次失败也不会顶穿「20 s 无状态变化」红线；
+# 原来的 8 s 恰好卡在实测下限附近，会稳定超时。
+MODEL_TIMEOUT_SEC = 15.0
+MODEL_RETRY = 2
+
 
 def load_api_key_module():
     try:
@@ -208,8 +214,19 @@ def build_client():
         return None, '初始化大模型客户端失败：%s' % exc
 
 
-def request_model(client, model, img_path, timeout, retry):
-    """调用视觉模型，返回 (原始文本, 错误说明)"""
+def _is_timeout_error(err):
+    low = (err or '').lower()
+    return 'timeout' in low or 'timed out' in low
+
+
+def request_model(client, model, img_path, timeout, retry, retry_on_timeout=False):
+    """调用视觉模型，返回 (原始文本, 错误说明)
+
+    重试策略：只对「快速失败」（连接重置、5xx 等）重试；
+    超时不再重试——单次已经吃满 timeout，再叠一次会直接顶穿整环节的时间上限。
+    每次失败都打印本次实际耗时，便于现场区分「网断了（几十毫秒失败）」和
+    「模型太慢（吃满 timeout）」。
+    """
     try:
         with open(img_path, 'rb') as fp:
             image_url = 'data:image/jpeg;base64,' + base64.b64encode(fp.read()).decode('utf-8')
@@ -218,6 +235,7 @@ def request_model(client, model, img_path, timeout, retry):
 
     last_err = ''
     for attempt in range(1, retry + 1):
+        t_attempt = time.time()
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -233,8 +251,14 @@ def request_model(client, model, img_path, timeout, retry):
             return (resp.choices[0].message.content or '').strip(), ''
         except Exception as exc:
             last_err = str(exc)
-            rospy.logwarn('第 %d 次调用失败：%s' % (attempt, exc))
-            rospy.sleep(1.0)
+            cost = time.time() - t_attempt
+            rospy.logwarn('第 %d 次调用失败（耗时 %.1f s / 上限 %.1f s）：%s'
+                          % (attempt, cost, timeout, exc))
+            if attempt < retry:
+                if _is_timeout_error(last_err) and not retry_on_timeout:
+                    rospy.logwarn('超时不再重试：单次已用满 %.1f s，继续重试会顶穿整环节时间上限' % timeout)
+                    break
+                rospy.sleep(1.0)
     return '', last_err
 
 
@@ -460,8 +484,8 @@ class CardRecognizer(object):
         self.result_topic = rospy.get_param('~result_topic', '/vision_result')
         self.auto_once = str(rospy.get_param('~auto_once', True)).lower() in ('true', '1', 'yes', 'on')
         self.warmup_frames = int(rospy.get_param('~warmup_frames', 10))
-        self.max_retry = int(rospy.get_param('~max_retry', 2))
-        self.timeout = float(rospy.get_param('~timeout', 30.0))
+        self.max_retry = int(rospy.get_param('~max_retry', MODEL_RETRY))
+        self.timeout = float(rospy.get_param('~model_timeout', MODEL_TIMEOUT_SEC))
         self.voice_enable = str(rospy.get_param('~voice_enable', True)).lower() in ('true', '1', 'yes', 'on')
         self.voice_topic = rospy.get_param('~voice_topic', DEFAULT_VOICE_TOPIC)
         self.answer_topic = rospy.get_param('~answer_topic', '/vision_answer')
@@ -504,7 +528,7 @@ class CardRecognizer(object):
         rospy.loginfo('  答案话题: %s（算术结果）' % self.answer_topic)
         rospy.loginfo('  结果文件: %s（schema %s）' % (RESULT_JSON, SCHEMA_VERSION))
         rospy.loginfo('  语音话题: %s（%s）' % (self.voice_topic, '开启' if self.voice_enable else '关闭'))
-        rospy.loginfo('  模型    : %s' % self.model)
+        rospy.loginfo('  模型    : %s（单次超时 %.1f s，超时不重试）' % (self.model, self.timeout))
         rospy.loginfo('  场景映射: %s' % ', '.join('%s=%d' % (k, v) for k, v in SCENE_CODE.items()))
         rospy.loginfo('  触发方式: %s / rosparam set /detect 1 / rosservice call /scene_detection'
                       % ('启动自动识别一次' if self.auto_once else '仅手动触发'))
@@ -641,7 +665,7 @@ class CardRecognizer(object):
 def parse_cli(argv=None):
     """手工解析命令行：roslaunch 会塞 __name:= 之类的参数，不能用 argparse"""
     argv = list(sys.argv[1:] if argv is None else argv)
-    opts = {'once': False, 'topic': '', 'timeout': 0.0, 'model': ''}
+    opts = {'once': False, 'topic': '', 'timeout': 0.0, 'model': '', 'model_timeout': 0.0}
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -656,11 +680,21 @@ def parse_cli(argv=None):
                 pass
         elif arg.startswith('--model='):
             opts['model'] = arg.split('=', 1)[1]
-        elif arg in ('--topic', '--timeout', '--model') and i + 1 < len(argv):
+        elif arg.startswith('--model-timeout='):
+            try:
+                opts['model_timeout'] = float(arg.split('=', 1)[1])
+            except ValueError:
+                pass
+        elif arg in ('--topic', '--timeout', '--model', '--model-timeout') and i + 1 < len(argv):
             value = argv[i + 1]
             if arg == '--timeout':
                 try:
                     opts['timeout'] = float(value)
+                except ValueError:
+                    pass
+            elif arg == '--model-timeout':
+                try:
+                    opts['model_timeout'] = float(value)
                 except ValueError:
                     pass
             elif arg == '--topic':
@@ -679,11 +713,14 @@ def run_once(opts):
     topic = opts['topic'] or rospy.get_param('~image_topic', '/usb_cam/image_raw')
     timeout = opts['timeout'] or float(rospy.get_param('~timeout', 20.0))
     model = opts['model'] or resolve_model()
+    model_timeout = (opts['model_timeout']
+                     or float(rospy.get_param('~model_timeout', MODEL_TIMEOUT_SEC)))
 
     print('=' * 58, flush=True)
     print('[场景识别] 一次性模式（豆包视觉大模型）', flush=True)
     print('  图像话题: %s（最长 %.0f 秒）' % (topic, timeout), flush=True)
     print('  模型    : %s' % model, flush=True)
+    print('  请求超时: %.1f 秒/次（超时不重试）' % model_timeout, flush=True)
     print('  场景映射: %s' % ', '.join('%s=%d' % (k, v) for k, v in SCENE_CODE.items()), flush=True)
     print('=' * 58, flush=True)
 
@@ -707,16 +744,16 @@ def run_once(opts):
         print('[失败] %s' % err, flush=True)
         return 3
 
-    # 单次 8 s 超时 + 最多 2 次尝试（中间固定 sleep 1 s）：最坏 8 + 1 + 8 = 17 s，
-    # 留在裁判「20 s 无状态变化」红线之内。原来写死 30 s × 2 次，弱网最长卡 60 s，
-    # 会把整条流程拖过红线直接判停，且 --timeout 传参对模型请求完全无效。
+    # 单次 15 s（实测 8.0~11.3 s）+ 超时不重试：最坏仍是 15 s，留在裁判
+    # 「20 s 无状态变化」红线内；只有连接重置之类的快速失败才会重试。
     t0 = time.time()
-    raw, err = request_model(client, model, SAVE_PATH, 8.0, 2)
+    raw, err = request_model(client, model, SAVE_PATH, model_timeout, MODEL_RETRY)
     cost = time.time() - t0
     if not raw:
-        print('[失败] 调用大模型失败（单次超时 8.0 s，共 2 次尝试，累计 %.1f s）' % cost, flush=True)
-        if 'timeout' in (err or '').lower() or 'timed out' in (err or '').lower():
-            print('  超时原因: 8.0 s 内模型没有返回（弱网/服务端排队），已放弃识别', flush=True)
+        print('[失败] 调用大模型失败（单次超时 %.1f s，累计 %.1f s）' % (model_timeout, cost), flush=True)
+        if _is_timeout_error(err):
+            print('  超时原因: %.1f s 内模型没有返回；实测正常需 8~11 s，'
+                  '若持续超时请先查网络，再考虑 --model-timeout 调大' % model_timeout, flush=True)
         print('  原始报错: %s' % err, flush=True)
         print('  %s' % explain_error(err), flush=True)
         save_result({}, cost, error='网络异常：%s' % err)
