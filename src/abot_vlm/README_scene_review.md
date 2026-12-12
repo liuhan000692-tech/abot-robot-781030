@@ -36,11 +36,14 @@ src/abot_vlm/
 │   ├── test_result_validator.py
 │   ├── test_result_viewer.py
 │   ├── test_review_logger.py
-│   └── test_image_description.py
+│   ├── test_image_description.py
+│   └── test_identify_service.py   # 豆包识别链路（无 ROS 环境时整组跳过）
 └── README_scene_review.md    # 本文件
 ```
 
-原有工程文件（`identify_service.py`、`navi.py` 等）**未做任何修改**。
+`scene_review` 包内的模块互不依赖 ROS；`identify_service.py` 现在会产出同一 schema 的结果
+（见第 9 节），可以直接用 `result_viewer.py` 打开它落盘的 `temp/identify_result.json`。
+`navi.py` / `nav_end.py` 等执行侧代码本轮未改动。
 
 ## 3. 数据结构
 
@@ -139,8 +142,9 @@ entries, skipped = logger.tail(20)
 python3 -m unittest discover -s src/abot_vlm/tests -v
 ```
 
-当前共 **67 条测试全部通过**（复核模块 57 条：第一轮 37 + 第二轮 15 + 第三轮 5；
-图文理解数据结构 10 条），在 Python 3.9 与 Python 3.6.9 上各跑一遍均通过。
+当前共 **83 条测试通过**（复核模块 57 条：第一轮 37 + 第二轮 15 + 第三轮 5；
+图文理解数据结构 10 条；豆包识别链路 16 条），在 Python 3.9 上全通过；
+Python 3.6.9 上 67 条通过、16 条跳过（该解释器没有 rospy，识别链路用例自动跳过）。
 
 任务书用例：
 
@@ -252,7 +256,45 @@ bad.error                # '网络异常：连接超时 8.0s'
 中文 JSON 往返、成功/失败工厂、失败原因必填、非法状态与耗时、
 以及「同一份记录同时走展示与日志」的复用链路验证。
 
-## 8. 已知限制
+## 8. 豆包场景识别节点（identify_service.py）
+
+水果识别已下线，改为「题目原文 + 场景描述」：
+
+| 项目 | 改动前 | 改动后 |
+|---|---|---|
+| 提示词 | 题目 / 答案 / 水果 | 题目 / 答案 / 场景 |
+| 解析 | `normalize_fruit` + `FRUIT_CODE` | 直接取 题目 / 答案 / 场景 |
+| 话题 `/vision_result` | 水果编号（6/7/8） | 场景描述文本 |
+| 话题 `/vision_answer` | 算术结果 | 不变 |
+| 服务名 | `/fruit_detection` | `/scene_detection` |
+| 播报 | 答案 + 水果 + 编号 | 只念答案 |
+| 落盘字段 | question / answer / fruit / code | schema 2.0 六个字段 + 上述旧键（`fruit=''`、`code=null`） |
+
+落盘示例（`temp/identify_result.json`，可被 `result_viewer.py` 直接打开）：
+
+```json
+{
+    "schema_version": "2.0",
+    "status": "success",
+    "question_text": "盘子里有 2 个苹果，吃掉 1 个，还剩几个苹果？",
+    "scene_description": "白色题卡立在浅灰色桌面上，右侧能看到黑色边框。",
+    "elapsed_time": 2.346,
+    "error": null,
+    "question": "……",
+    "answer": 1,
+    "answer_text": "1",
+    "fruit": "",
+    "code": null,
+    "stamp": 1797076088.03
+}
+```
+
+**执行侧影响**：`navi.apply_vision_targets()` 与 `nav_end.apply_target_ids()` 仍要求
+`answer` 和 `code` 同时存在，而 `code` 现在恒为 `null`，因此整条自动流程会在识别结束后
+报「识别结果不完整」并退出。这是「水果 → 编号」映射下线后的预期结果，
+需要业务侧给出新的编号来源后才能恢复自动打靶。
+
+## 9. 已知限制
 
 - `question_text` / `scene_description` 的内容由调用方填入，本模块不生成、不改写、不做语义判断；
 - `image_description` 只定义结果格式，**不含图像理解实现与提示词**，不能据此认为工具已具备识图能力；

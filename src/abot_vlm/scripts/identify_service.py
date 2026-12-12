@@ -6,25 +6,26 @@ Copyright (c) [Zachary]
 Author:Zachary
 
 ------------------------------------------------------------------
-identify_service.py —— AIC 题卡识别节点
+identify_service.py —— 总决赛场景识别节点（豆包视觉大模型）
 
-一次抓图、一次请求，识别三件事：
-  1. 图片中的题目信息：完整文字 + 计算出的答案
-  2. 图片中的水果：榴莲 / 杨桃 / 山竹
-  3. 水果编号：榴莲 = 6，杨桃 = 7，山竹 = 8
+一次抓图、一次请求，识别两件事：
+  1. 题目信息：图片中的完整题目原文 + 计算出的答案
+  2. 场景描述：画面的自然语言描述（题卡位置、背景、可见物体）
 
 触发方式（任选）：
   * 启动后自动识别一次（~auto_once，默认 true）
   * rosparam set /detect 1
-  * rosservice call /fruit_detection
+  * rosservice call /scene_detection
 
 输出：
-  * 终端分三块打印：题目信息 / 水果与编号 / 模型原始返回
-  * 话题 ~result_topic（默认 /vision_result）发布水果编号字符串（6/7/8，识别不出为空）
-  * 话题 ~answer_topic（默认 /vision_answer）发布算术结果（旋转靶编号）
-  * 结果落盘到 temp/identify_result.json：算术结果 + 水果 + 水果编号，供后续流程读取
-  * 话题 ~voice_topic（默认 /voiceWords）发布播报文本：答案 + 水果 + 编号
-    仅在识别成功（拿到水果编号）时播报；识别失败或无结果时不发声
+  * 终端分三块打印：题目信息 / 场景描述 / 模型原始返回
+  * 话题 ~result_topic（默认 /vision_result）发布场景描述文本
+  * 话题 ~answer_topic（默认 /vision_answer）发布算术结果
+  * 结果落盘到 temp/identify_result.json（schema 2.0，可直接用
+    scene_review/result_viewer.py 查看）；同时保留 question/answer/fruit/code
+    等旧字段，其中 fruit 恒为空、code 恒为 null（水果映射已下线）
+  * 话题 ~voice_topic（默认 /voiceWords）发布播报文本：答案
+    仅在题目与场景都识别到时播报
 ------------------------------------------------------------------
 '''
 import base64
@@ -47,32 +48,22 @@ from std_srvs.srv import Trigger, TriggerResponse
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SAVE_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, '..', 'temp'))
 SAVE_PATH = os.path.join(SAVE_DIR, 'vl_now.jpg')
-# 识别结果落盘文件：navi / nav_end 等其它进程从这里取「算术结果」和「水果编号」
+# 识别结果落盘文件：navi / nav_end 等其它进程从这里读取识别结果
 RESULT_JSON = os.path.join(SAVE_DIR, 'identify_result.json')
 
-# 水果 -> 编号。题目里只出现这三种，顺序就是 6 / 7 / 8
-FRUIT_CODE = {
-    '榴莲': 6,
-    '杨桃': 7,
-    '山竹': 8,
-}
-
-# 模型可能返回英文或同义说法，统一归到上面三种
-FRUIT_ALIASES = {
-    'durian': '榴莲', '榴莲果': '榴莲', '榴莲肉': '榴莲',
-    'starfruit': '杨桃', 'star fruit': '杨桃', '杨桃果': '杨桃', '星星果': '杨桃', '五敛子': '杨桃',
-    'mangosteen': '山竹', '山竹果': '山竹', '莽吉柿': '山竹', '倒捻子': '山竹',
-}
+# 结果文件版本：与 scene_review 的 schema 2.0 对齐，
+# 落盘后可以直接用 scene_review/result_viewer.py 打开查看
+SCHEMA_VERSION = '2.0'
 
 PROMPT = (
     '请仔细看这张图片，完成两件事：\n'
     '1. 读出图中所有的文字（通常是一道小学数学应用题），并算出答案；\n'
-    '2. 判断图中出现的水果是哪一种。候选只有三种：榴莲、杨桃、山竹；'
-    '如果都不是，写“其他”。\n'
+    '2. 用一两句话描述画面的整体场景：题卡或纸张的位置、背景、画面上还看得见的物体。\n'
+    '   只描述真实看到的内容，不要猜测看不到的部分。\n'
     '严格按下面三行格式回答，不要输出任何多余内容：\n'
     '题目：<图中完整的题目文字>\n'
     '答案：<阿拉伯数字>\n'
-    '水果：<榴莲/杨桃/山竹/其他>'
+    '场景：<图片的自然语言描述>'
 )
 
 DEFAULT_MODEL = 'doubao-seed-2-1-pro-260915'
@@ -242,34 +233,15 @@ def field_of(raw, name):
     return ''
 
 
-def normalize_fruit(name):
-    text = (name or '').strip().strip('。.,，').lower()
-    if not text:
-        return ''
-    for code_name in FRUIT_CODE:
-        if code_name in text:
-            return code_name
-    for alias, code_name in FRUIT_ALIASES.items():
-        if alias in text:
-            return code_name
-    return ''
-
-
-def fruit_code(name):
-    fruit = normalize_fruit(name)
-    return FRUIT_CODE.get(fruit)
-
-
 def parse_result(raw):
-    """返回 dict：question / answer / fruit / code"""
+    """返回 dict：question / answer / scene
+
+    模型没按格式回答时对应字段为空串，由 build_record 判为 failed，
+    原始返回仍会完整打印，便于现场判断是提示词问题还是图片问题。
+    """
     question = field_of(raw, '题目')
     answer = field_of(raw, '答案')
-    fruit_raw = field_of(raw, '水果')
-
-    # 兜底：模型没按格式来时，从全文里抓水果名
-    if not fruit_raw:
-        fruit_raw = raw or ''
-    fruit = normalize_fruit(fruit_raw)
+    scene = field_of(raw, '场景')
 
     if not answer:
         nums = re.findall(r'答案[^0-9]{0,6}(\d+)', raw or '')
@@ -278,27 +250,55 @@ def parse_result(raw):
     return {
         'question': question,
         'answer': answer,
-        'fruit': fruit,
-        'code': FRUIT_CODE.get(fruit),
+        'scene': scene,
     }
 
 
 def answer_number(result):
-    """把答案转成整数，作为旋转靶编号；没有有效数字返回 None"""
+    """把答案转成整数；没有有效数字返回 None"""
     match = re.search(r'-?\d+', str(result.get('answer') or ''))
     return int(match.group()) if match else None
 
 
-def save_result(result):
-    """把识别结果落盘，供 navi / nav_end 跨进程读取（数据存储）"""
-    data = {
-        'question': result.get('question', ''),
-        'answer': answer_number(result),
+def build_record(result, cost, error=''):
+    """组装 schema 2.0 结果记录，并保留旧字段供 navi / nav_end 读取
+
+    旧字段说明（水果映射已下线）：
+      * fruit 恒为空串、code 恒为 None —— 移动靶编号不再由识别给出；
+      * answer 仍是算术结果，供需要它的调用方使用；
+      * question / answer_text 保留，避免旧读取方 KeyError。
+    """
+    question = (result.get('question') or '').strip()
+    scene = (result.get('scene') or '').strip()
+    answer = answer_number(result)
+
+    if question and scene:
+        status = 'success'
+        error_text = None
+    else:
+        status = 'failed'
+        error_text = error or '内容无法理解：模型未返回题目或场景描述'
+
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'status': status,
+        'question_text': question,
+        'scene_description': scene,
+        'elapsed_time': round(float(cost), 3),
+        'error': error_text,
+        # ---- 以下为旧字段，保持键存在，避免 navi / nav_end 读取时 KeyError ----
+        'question': question,
+        'answer': answer,
         'answer_text': result.get('answer', ''),
-        'fruit': result.get('fruit', ''),
-        'code': result.get('code'),
+        'fruit': '',
+        'code': None,
         'stamp': time.time(),
     }
+
+
+def save_result(result, cost=0.0, error=''):
+    """把识别结果落盘，供 navi / nav_end 跨进程读取（数据存储）"""
+    data = build_record(result, cost, error)
     try:
         if not os.path.isdir(SAVE_DIR):
             os.makedirs(SAVE_DIR)
@@ -320,14 +320,13 @@ def format_report(result, raw, cost):
         '=' * 58,
         '[1] 图片中的题目信息',
         '=' * 58,
-        '  题目：%s' % (result['question'] or '（未能读出，见下方原始返回）'),
-        '  答案：%s' % (result['answer'] or '（未解析到）'),
+        '  题目：%s' % (result.get('question') or '（未能读出，见下方原始返回）'),
+        '  答案：%s' % (result.get('answer') or '（未解析到）'),
         '',
         '=' * 58,
-        '[2] 图片中的水果',
+        '[2] 图片中的场景描述',
         '=' * 58,
-        '  水果：%s' % (result['fruit'] or '未识别为三种候选水果之一'),
-        '  编号：%s' % (result['code'] if result['code'] else '无'),
+        '  场景：%s' % (result.get('scene') or '（未能描述，见下方原始返回）'),
         '',
         '=' * 58,
         '[3] 模型原始返回',
@@ -346,23 +345,20 @@ DEFAULT_VOICE_TOPIC = '/voiceWords'
 
 
 def is_valid_result(result):
-    """识别是否成功：必须拿到水果编号（6/7/8）。
-    没有编号说明没认出候选水果，此时不播报，只保留终端/话题输出。
+    """识别是否成功：题目原文与场景描述都有内容才算可用结果。
+    失败时仍然落盘并打印，只是不播报。
     """
-    return bool(result) and result.get('code') is not None
+    return (bool(result)
+            and bool((result.get('question') or '').strip())
+            and bool((result.get('scene') or '').strip()))
 
 
 def build_speech(result):
-    """拼出要播报的中文句子：识别结果（答案）+ 水果 + 编号。
-    调用前应先用 is_valid_result 判断，保证编号一定存在。
-    """
-    parts = []
-    if result.get('answer'):
-        parts.append('答案是%s' % result['answer'])
-
-    fruit = result.get('fruit') or ''
-    parts.append('水果是%s，编号%d' % (fruit, result['code']))
-    return '，'.join(parts)
+    """播报内容：只念答案。场景描述较长，念出来容易把 TTS 拖过超时。"""
+    answer = (result.get('answer') or '').strip()
+    if answer:
+        return '答案是%s' % answer
+    return '场景识别完成'
 
 
 def wait_for_subscriber(pub, timeout):
@@ -426,7 +422,7 @@ class CardRecognizer(object):
         self._auto_done = False
         self._busy = False
         self._trigger = threading.Event()
-        self._last = {'question': '', 'answer': '', 'fruit': '', 'code': None}
+        self._last = {'question': '', 'answer': '', 'scene': ''}
 
         # 结果话题加 latch：后启动的 navi / nav_end 也能拿到最后一帧结果
         self.pub = rospy.Publisher(self.result_topic, String, queue_size=10, latch=True)
@@ -434,7 +430,7 @@ class CardRecognizer(object):
         # 语音发布者常驻：避免每次播报都新建，首条消息容易丢
         self.voice_pub = rospy.Publisher(self.voice_topic, String, queue_size=10)
         self.sub = rospy.Subscriber(self.image_topic, ROSImage, self._on_image, queue_size=1)
-        self.srv = rospy.Service('fruit_detection', Trigger, self._on_service)
+        self.srv = rospy.Service('scene_detection', Trigger, self._on_service)
 
         worker = threading.Thread(target=self._work_loop)
         worker.daemon = True
@@ -443,13 +439,13 @@ class CardRecognizer(object):
         rospy.loginfo('=' * 58)
         rospy.loginfo('题卡识别节点已启动')
         rospy.loginfo('  图像话题: %s' % self.image_topic)
-        rospy.loginfo('  结果话题: %s（水果编号）' % self.result_topic)
+        rospy.loginfo('  结果话题: %s（场景描述）' % self.result_topic)
         rospy.loginfo('  答案话题: %s（算术结果）' % self.answer_topic)
-        rospy.loginfo('  结果文件: %s' % RESULT_JSON)
+        rospy.loginfo('  结果文件: %s（schema %s）' % (RESULT_JSON, SCHEMA_VERSION))
         rospy.loginfo('  语音话题: %s（%s）' % (self.voice_topic, '开启' if self.voice_enable else '关闭'))
         rospy.loginfo('  模型    : %s' % self.model)
-        rospy.loginfo('  水果映射: %s' % ', '.join('%s=%d' % (k, v) for k, v in FRUIT_CODE.items()))
-        rospy.loginfo('  触发方式: %s / rosparam set /detect 1 / rosservice call /fruit_detection'
+        rospy.loginfo('  识别内容: 题目原文 + 场景描述（水果识别与编号映射已下线）')
+        rospy.loginfo('  触发方式: %s / rosparam set /detect 1 / rosservice call /scene_detection'
                       % ('启动自动识别一次' if self.auto_once else '仅手动触发'))
         rospy.loginfo('=' * 58)
 
@@ -486,8 +482,9 @@ class CardRecognizer(object):
             self._trigger.set()
 
     def _on_service(self, _req):
-        if self._last['code']:
-            return TriggerResponse(success=True, message=str(self._last['code']))
+        scene = (self._last.get('scene') or '').strip()
+        if scene:
+            return TriggerResponse(success=True, message=scene)
         self._trigger.set()
         return TriggerResponse(success=False, message='识别中')
 
@@ -517,6 +514,7 @@ class CardRecognizer(object):
         try:
             if not cv2.imwrite(SAVE_PATH, frame):
                 rospy.logerr('图片写入失败，检查目录权限：%s' % SAVE_PATH)
+                save_result({}, 0.0, error='图片读取失败：临时图片写入失败 %s' % SAVE_PATH)
                 return
             rospy.loginfo('已抓图：%s' % SAVE_PATH)
 
@@ -525,6 +523,8 @@ class CardRecognizer(object):
             if not raw:
                 rospy.logerr('调用大模型失败：%s' % err)
                 rospy.logerr('  %s' % explain_error(err))
+                # 失败也落盘：下游读到的是一条带原因的 failed 记录，而不是空文件或旧结果
+                save_result({}, cost, error='网络异常：%s' % err)
                 return
 
             result = parse_result(raw)
@@ -532,20 +532,20 @@ class CardRecognizer(object):
                 self._last = result
             self._print_result(result, raw, cost)
 
-            # 数据存储：算术结果（旋转靶编号）+ 水果编号（移动靶编号）
-            save_result(result)
+            # 数据存储：schema 2.0 场景记录（含兼容旧读取方的字段）
+            save_result(result, cost)
 
-            code = result['code']
+            # 场景描述发布到 /vision_result（话题语义由「水果编号」改为「场景描述」）
+            self.pub.publish(String(data=result.get('scene') or ''))
             answer = answer_number(result)
-            self.pub.publish(String(data='' if code is None else str(code)))
             if answer is not None:
                 self.answer_pub.publish(Int32(data=answer))
 
-            # 播报：识别成功（有水果编号）才播，内容 = 答案 + 水果 + 编号
+            # 播报：题目与场景都识别到才播，内容 = 答案
             if not self.voice_enable:
                 return
             if not is_valid_result(result):
-                rospy.loginfo('未识别到有效水果编号，跳过语音播报')
+                rospy.loginfo('未识别到有效题目/场景，跳过语音播报')
                 return
             self._speak_async(build_speech(result))
         finally:
@@ -619,10 +619,10 @@ def run_once(opts):
     model = opts['model'] or resolve_model()
 
     print('=' * 58, flush=True)
-    print('[题卡识别] 一次性模式', flush=True)
+    print('[场景识别] 一次性模式（豆包视觉大模型）', flush=True)
     print('  图像话题: %s（最长 %.0f 秒）' % (topic, timeout), flush=True)
     print('  模型    : %s' % model, flush=True)
-    print('  水果映射: %s' % ', '.join('%s=%d' % (k, v) for k, v in FRUIT_CODE.items()), flush=True)
+    print('  识别内容: 题目原文 + 场景描述（水果识别与编号映射已下线）', flush=True)
     print('=' * 58, flush=True)
 
     grabber = FrameGrabber(topic)
@@ -635,6 +635,7 @@ def run_once(opts):
         os.makedirs(SAVE_DIR)
     if not cv2.imwrite(SAVE_PATH, frame):
         print('[失败] 图片写入失败，检查目录权限：%s' % SAVE_PATH, flush=True)
+        save_result({}, 0.0, error='图片读取失败：临时图片写入失败 %s' % SAVE_PATH)
         return 2
     h, w = frame.shape[:2]
     print('已抓图：%s（%dx%d）' % (SAVE_PATH, w, h), flush=True)
@@ -656,23 +657,25 @@ def run_once(opts):
             print('  超时原因: 8.0 s 内模型没有返回（弱网/服务端排队），已放弃识别', flush=True)
         print('  原始报错: %s' % err, flush=True)
         print('  %s' % explain_error(err), flush=True)
+        save_result({}, cost, error='网络异常：%s' % err)
         return 3
 
     result = parse_result(raw)
     for line in format_report(result, raw, cost):
         print(line, flush=True)
 
-    # 数据存储 + 话题发布：算术结果（旋转靶）/ 水果编号（移动靶）
-    data = save_result(result)
-    code = result['code']
+    # 数据存储 + 话题发布：场景记录（schema 2.0）+ 算术结果
+    data = save_result(result, cost)
     answer = answer_number(result)
     answer_pub = rospy.Publisher('/vision_answer', Int32, queue_size=1, latch=True)
-    code_pub = rospy.Publisher('/vision_result', String, queue_size=1, latch=True)
-    code_pub.publish(String(data='' if code is None else str(code)))
+    scene_pub = rospy.Publisher('/vision_result', String, queue_size=1, latch=True)
+    scene_pub.publish(String(data=result.get('scene') or ''))
     if answer is not None:
         answer_pub.publish(Int32(data=answer))
-    print('旋转靶编号（算术结果）：%s' % (data.get('answer') if data else '无'), flush=True)
-    print('移动靶编号（水果编号）：%s' % ('%s（%s）' % (code, data.get('fruit', '')) if code else '无'), flush=True)
+    print('识别状态：%s' % (data.get('status') if data else '无'), flush=True)
+    print('题目原文：%s' % (data.get('question_text') or '无'), flush=True)
+    print('场景描述：%s' % (data.get('scene_description') or '无'), flush=True)
+    print('算术答案：%s' % (data.get('answer') if data else '无'), flush=True)
     rospy.sleep(0.5)
 
     # 一次性模式进程很快退出，这里同步播报，确保消息真正发出去
@@ -680,7 +683,7 @@ def run_once(opts):
     if not voice_enable:
         print('语音播报已关闭', flush=True)
     elif not is_valid_result(result):
-        print('未识别到有效水果编号，跳过语音播报', flush=True)
+        print('未识别到有效题目/场景，跳过语音播报', flush=True)
     else:
         speech = build_speech(result)
         print('播报内容：%s' % speech, flush=True)
