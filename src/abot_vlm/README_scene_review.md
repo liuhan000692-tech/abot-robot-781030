@@ -67,6 +67,8 @@ src/abot_vlm/
 - `failed`：文本字段可以为空，但必须给出非空的 `error` 说明失败原因；
 - `unknown`：所有文本字段都可以为空，`error` 也可以为 null。
 
+文本字段缺省或为 null 时，展示层统一输出空白，不会在终端打印 `None`。
+
 ## 4. 用法
 
 ### 4.1 命令行查看一条结果
@@ -118,8 +120,10 @@ entries, skipped = logger.tail(20)
 | 场景 | 行为 |
 |---|---|
 | 上次写入中断，最后一行没有换行 | 追加前先补 `\n`，新记录不会被拼进残行 |
+| 上次写入中断在 CRLF 中间（末字节只有 `\r`） | 同样先补 `\n`（只判断 `\n`，不把 `\r` 当作行界） |
 | 数据含 `NaN` / `Infinity` | 严格 JSON 序列化（`allow_nan=False`）直接拒绝，不写出坏行 |
 | 日志某行是非法 UTF-8 | 只跳过该行并计入 `skipped`，整个 `tail()` 不抛异常 |
+| 日志某行嵌套过深（`RecursionError`） | 同样只跳过该行，后续正常记录仍可读出 |
 | 日志某行是 `null`、`{}`、数组或结构错误 | 解析后再过 `validate_result`，判定为损坏并计入 `skipped` |
 | 日志很长 | 用 `deque(maxlen=limit)` 只保留最近 `limit` 条，不把历史全部读进内存 |
 | 日志文件为 `NaN` 字面量 | 读取时按 JSON 语法错误处理（`parse_constant` 拒绝） |
@@ -132,7 +136,8 @@ entries, skipped = logger.tail(20)
 python3 -m unittest discover -s src/abot_vlm/tests -v
 ```
 
-当前共 **52 条测试全部通过**（第一轮 37 条 + 第二轮 15 条回归）。
+当前共 **57 条测试全部通过**（第一轮 37 条 + 第二轮 15 条回归 + 第三轮 5 条回归），
+在 Python 3.9 与 Python 3.6.9 上各跑一遍均通过。
 
 任务书用例：
 
@@ -162,9 +167,17 @@ python3 -m unittest discover -s src/abot_vlm/tests -v
 | `NaN` 被写入日志 | `test_nan_in_extra_field_is_rejected`、`test_nan_in_file_is_rejected` |
 | `tail(limit)` 全量驻留内存 | `test_tail_limit_keeps_only_latest`、`test_tail_limit_zero_returns_nothing` |
 
+第三轮评审问题回归：
+
+| 评审问题 | 回归用例 |
+|---|---|
+| 末字节只有 `\r` 时记录被拼接 | `test_cr_only_ending_does_not_merge_records` |
+| 深层嵌套 JSON 触发 `RecursionError` | `test_deeply_nested_json_line_is_skipped`、`test_deeply_nested_json_file_is_rejected` |
+| 非成功状态空文本显示 `None` | `test_unknown_status_without_text_shows_blank`、`test_failed_status_without_text_shows_blank` |
+
 ## 6. 兼容性
 
-- 目标版本 Python 3，在 Python 3.9 上完成本轮验证。
+- 目标版本 Python 3，本轮在 Python 3.9 与 Python 3.6.9 上实测（3.6 走 dataclasses 回退分支）。
 - Ubuntu 18.04 自带 Python 3.6 没有 `dataclasses` 标准库，`result_schema.py` 内置等价回退实现（字段名、默认值、`to_dict` 行为一致）。
 - 只用标准库（`json` / `math` / `os` / `sys` / `collections` / `unittest`），不依赖 ROS 与第三方包。
 

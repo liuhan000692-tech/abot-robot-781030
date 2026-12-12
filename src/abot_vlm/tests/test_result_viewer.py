@@ -69,6 +69,26 @@ class TestDisplayResult(unittest.TestCase):
         self.assertIn('failed', text)
         self.assertIn('相机未就绪，未采集到图像', text)
 
+    def test_unknown_status_without_text_shows_blank(self):
+        """文本缺省时展示层不能把 None 打到终端。"""
+        out = io.StringIO()
+        data = {'schema_version': '2.0', 'status': 'unknown',
+                'elapsed_time': 0.5, 'error': None}
+        self.assertTrue(display_result(data, stream=out))
+        text = out.getvalue()
+        self.assertNotIn('None', text)
+        self.assertIn('题目原文：', text)
+        self.assertIn('场景描述：', text)
+
+    def test_failed_status_without_text_shows_blank(self):
+        out = io.StringIO()
+        data = {'schema_version': '2.0', 'status': 'failed',
+                'elapsed_time': 1.0, 'error': '相机未就绪'}
+        self.assertTrue(display_result(data, stream=out))
+        text = out.getvalue()
+        self.assertNotIn('None', text)
+        self.assertIn('相机未就绪', text)
+
     def test_display_layer_has_no_fruit_description(self):
         """P0：展示层不得残留水果相关描述（识别/映射相关字样只允许出现在执行侧）。"""
         with open(VIEWER_PATH, encoding='utf-8') as fp:
@@ -123,6 +143,17 @@ class TestLoadResultFile(unittest.TestCase):
                 self.assertIsNone(data)
                 self.assertIn('必须包含 JSON 对象', error)
                 self.assertIn(typename, error)
+
+    def test_deeply_nested_json_file_is_rejected(self):
+        """嵌套过深的文件在 3.6/3.9 上会让 json 抛 RecursionError，必须转成中文错误。"""
+        payload = '[' * 2000 + ']' * 2000
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'deep.json')
+            with open(path, 'w', encoding='utf-8') as fp:
+                fp.write(payload)
+            data, error = load_result_file(path)
+        self.assertIsNone(data)
+        self.assertIn('JSON 解析失败', error)
 
     def test_nan_in_file_is_rejected(self):
         """json 默认接受 NaN，但那是非法 JSON；读取时必须当解析失败处理。"""

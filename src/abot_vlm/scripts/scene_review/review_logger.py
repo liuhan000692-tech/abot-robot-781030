@@ -50,7 +50,8 @@ class ReviewLogger(object):
         try:
             # allow_nan=False：严格 JSON，附加字段里混入 NaN 直接拒绝而不是写出坏行
             line = json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
+            # 附加字段自引用/嵌套过深时 json 会抛 RecursionError，同样按序列化失败处理
             raise ValueError('结果无法序列化为 JSON：%s' % exc)
 
         # 上次写入可能在行尾中断（断电/被杀），先补换行，否则本条会拼到残行后面一起坏掉
@@ -62,7 +63,11 @@ class ReviewLogger(object):
         return self.path
 
     def _ensure_trailing_newline(self):
-        """日志最后一行若没有换行结尾，先补一个 b'\\n'。"""
+        """日志最后一行若没有以 b'\\n' 结尾，先补一个。
+
+        只判断 b'\\n'：二进制逐行读取以 b'\\n' 为分隔符，末字节是 b'\\r'（CRLF 写到
+        一半被打断）时同样需要补 \\n，否则新记录会和残行拼成一条。
+        """
         if not os.path.isfile(self.path):
             return
         try:
@@ -75,7 +80,7 @@ class ReviewLogger(object):
         except OSError:
             return
 
-        if last not in (b'\n', b'\r'):
+        if last != b'\n':
             with open(self.path, 'ab') as fp:
                 fp.write(b'\n')
 
@@ -100,7 +105,8 @@ class ReviewLogger(object):
                     continue
                 try:
                     entry = json.loads(raw.decode('utf-8'), parse_constant=_reject_constant)
-                except (UnicodeDecodeError, ValueError):
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    # 嵌套过深的坏行会让 json 抛 RecursionError，同样只算这一行损坏
                     skipped += 1
                     continue
                 if validate_result(entry):

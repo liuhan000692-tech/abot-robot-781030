@@ -32,8 +32,9 @@ def load_result_file(path):
             parsed = json.load(fp, parse_constant=_reject_constant)
     except OSError as exc:
         return None, '读取失败：%s' % exc
-    except ValueError as exc:
-        # json.JSONDecodeError、UnicodeDecodeError、parse_constant 抛出的异常都是 ValueError
+    except (ValueError, RecursionError) as exc:
+        # JSONDecodeError / UnicodeDecodeError / parse_constant 都是 ValueError；
+        # 嵌套过深的文件会让 json 抛 RecursionError，同样算解析失败而不是崩掉 CLI
         return None, 'JSON 解析失败：%s' % exc
 
     if not isinstance(parsed, dict):
@@ -41,6 +42,12 @@ def load_result_file(path):
         return None, '结果文件必须包含 JSON 对象（顶层应是 {...}），实际为 %s' % type(parsed).__name__
 
     return parsed, None
+
+
+def _display_text(data, key):
+    """文本字段的展示值：缺省/None/非字符串统一显示为空白，避免终端出现 None。"""
+    value = data.get(key)
+    return value.strip() if isinstance(value, str) else ''
 
 
 def display_result(data, stream=None):
@@ -58,8 +65,8 @@ def display_result(data, stream=None):
     print(SEPARATOR, file=out)
 
     print('执行状态：', data.get('status'), file=out)
-    print('题目原文：', data.get('question_text'), file=out)
-    print('场景描述：', data.get('scene_description'), file=out)
+    print('题目原文：', _display_text(data, 'question_text'), file=out)
+    print('场景描述：', _display_text(data, 'scene_description'), file=out)
     print('执行耗时：', data.get('elapsed_time'), '秒', file=out)
 
     if data.get('error'):

@@ -94,6 +94,25 @@ class TestReviewLogger(unittest.TestCase):
         self.assertEqual(skipped, 1)
         self.assertEqual([entry['elapsed_time'] for entry in entries], [2.0, 2.5])
 
+    def test_cr_only_ending_does_not_merge_records(self):
+        """CRLF 写到一半（只剩 \\r）时也要补 \\n，否则下一条记录会被拼进残行。"""
+        self._write_raw(json.dumps(VALID_RESULT).encode('utf-8') + b'\r')
+
+        self.logger.log(dict(VALID_RESULT, elapsed_time=4.0))
+
+        entries, skipped = self.logger.tail(10)
+        self.assertEqual(skipped, 0)
+        self.assertEqual([entry['elapsed_time'] for entry in entries], [2.0, 4.0])
+
+    def test_deeply_nested_json_line_is_skipped(self):
+        """嵌套过深会触发 RecursionError，单行损坏不能让 tail() 整体失败。"""
+        self._write_raw(('[' * 2000 + ']' * 2000).encode('utf-8') + b'\n')
+        self.logger.log(VALID_RESULT)
+
+        entries, skipped = self.logger.tail(10)
+        self.assertEqual(skipped, 1)
+        self.assertEqual(len(entries), 1)
+
     def test_invalid_utf8_line_is_skipped_without_raising(self):
         self._write_raw(b'\xff\xfe broken bytes\n')
         self.logger.log(VALID_RESULT)
