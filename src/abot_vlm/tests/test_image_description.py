@@ -81,6 +81,31 @@ class TestImageDescription(unittest.TestCase):
         self.assertEqual(description.error, ERROR_LABELS[ERROR_CONTENT])
         self.assertEqual(description.validate(), [])
 
+    def test_false_error_is_not_silently_dropped(self):
+        """error=False 不能被 or 吞成 None，必须原样留给校验层报错。"""
+        description = ImageDescription(status='failed', elapsed_time=1.0, error=False)
+        record = description.to_result_dict()
+        self.assertIs(record['error'], False)
+        self.assertIn('异常信息字段必须是字符串或 null', description.validate())
+        self.assertFalse(description.is_valid())
+
+    def test_zero_error_is_not_silently_dropped(self):
+        description = ImageDescription(status='failed', elapsed_time=1.0, error=0)
+        self.assertEqual(description.to_result_dict()['error'], 0)
+        self.assertFalse(description.is_valid())
+
+    def test_failure_accepts_exception_detail(self):
+        """直接传异常对象不能让 failure() 崩在 .strip() 上。"""
+        description = failure(ERROR_NETWORK, TimeoutError('timed out after 8s'))
+        self.assertEqual(description.error, '网络异常：timed out after 8s')
+        self.assertEqual(description.validate(), [])
+
+    def test_exception_as_error_field_is_rejected_not_crashed(self):
+        description = ImageDescription(status='failed', elapsed_time=0.5,
+                                       error=TimeoutError('timed out'))
+        self.assertIn('异常信息字段必须是字符串或 null', description.validate())
+        self.assertFalse(description.is_valid())
+
     def test_failed_without_reason_is_invalid(self):
         description = ImageDescription(status='failed', elapsed_time=1.0)
         self.assertFalse(description.is_valid())

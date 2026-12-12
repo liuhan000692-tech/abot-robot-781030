@@ -59,14 +59,19 @@ class ImageDescription(NamedTuple):
         }
 
     def to_result_dict(self):
-        """转成 scene_review 的 schema 2.0 记录，复用现有展示/校验/日志"""
+        """转成 scene_review 的 schema 2.0 记录，复用现有展示/校验/日志
+
+        只有空串 error 收敛成 None；其它非字符串值（False、异常对象等）原样保留，
+        由 validate_result 明确报「异常信息字段必须是字符串或 null」，
+        不能用 ``or`` 这类写法把 False 静默变成 None。
+        """
         return {
             'schema_version': SCHEMA_VERSION,
             'status': self.status,
             'question_text': self.question_text,
             'scene_description': self.scene_description,
             'elapsed_time': self.elapsed_time,
-            'error': self.error or None,
+            'error': None if self.error == '' else self.error,
         }
 
     def validate(self):
@@ -87,10 +92,13 @@ def success(question_text, scene_description, elapsed_time=0.0):
 
 
 def failure(category, detail='', elapsed_time=0.0):
-    """构造一条失败结果；error 带中文类别前缀，日志里可直接按类别检索"""
+    """构造一条失败结果；error 带中文类别前缀，日志里可直接按类别检索。
+
+    detail 允许直接传异常对象（如 ``TimeoutError('timed out')``）：
+    这里统一转成文本，不会因为对象没有 ``strip()`` 而抛 AttributeError。
+    """
     label = ERROR_LABELS.get(category, ERROR_LABELS[ERROR_UNKNOWN])
-    detail = (detail or '').strip()
-    text = '%s：%s' % (label, detail) if detail else label
+    text = '' if detail is None else str(detail).strip()
     return ImageDescription(status=STATUS_FAILED,
                             elapsed_time=elapsed_time,
-                            error=text)
+                            error='%s：%s' % (label, text) if text else label)

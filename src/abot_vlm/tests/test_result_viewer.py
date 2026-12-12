@@ -145,7 +145,12 @@ class TestLoadResultFile(unittest.TestCase):
                 self.assertIn(typename, error)
 
     def test_deeply_nested_json_file_is_rejected(self):
-        """嵌套过深的文件在 3.6/3.9 上会让 json 抛 RecursionError，必须转成中文错误。"""
+        """嵌套过深的文件必须给出中文错误，且不能抛异常。
+
+        不同 Python 版本行为不同：3.6/3.9 的 json 会抛 RecursionError（转成
+        「JSON 解析失败」），3.12+ 的 C 扫描器可能直接解析成功，此时顶层不是
+        对象，走「必须包含 JSON 对象」。两种结果都算合格，断言不锁定具体文案。
+        """
         payload = '[' * 2000 + ']' * 2000
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'deep.json')
@@ -153,7 +158,8 @@ class TestLoadResultFile(unittest.TestCase):
                 fp.write(payload)
             data, error = load_result_file(path)
         self.assertIsNone(data)
-        self.assertIn('JSON 解析失败', error)
+        self.assertTrue(error)
+        self.assertTrue(error.startswith('JSON 解析失败') or '必须包含 JSON 对象' in error)
 
     def test_nan_in_file_is_rejected(self):
         """json 默认接受 NaN，但那是非法 JSON；读取时必须当解析失败处理。"""

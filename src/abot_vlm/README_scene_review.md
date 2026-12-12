@@ -142,9 +142,28 @@ entries, skipped = logger.tail(20)
 python3 -m unittest discover -s src/abot_vlm/tests -v
 ```
 
-当前共 **92 条测试通过**（复核模块 57 条：第一轮 37 + 第二轮 15 + 第三轮 5；
-图文理解数据结构 10 条；豆包识别链路 25 条），在 Python 3.9 上全通过；
-Python 3.6.9 上 67 条通过、25 条跳过（该解释器没有 rospy，识别链路用例自动跳过）。
+### 5.1 测试范围（按依赖划分）
+
+| 分组 | 用例数 | 依赖 | 覆盖内容 |
+|---|---:|---|---|
+| 独立复核模块 | 57 | 无（纯标准库） | schema、校验、展示、日志 |
+| 图文理解数据结构 | 14 | 无（纯标准库） | `ImageDescription`、工厂、异常字段边界 |
+| 识别链路 | 26 | rospy / cv2 / ROS 消息包 | 提示词、场景映射、解析、落盘 |
+| 实机验收 | — | 相机 + 豆包 API | 见第 10 节，尚未执行 |
+
+共 **97 条**。Python 3.9 上 97 条全部执行并通过；Python 3.6.9 上执行 71 条通过、
+26 条跳过（该解释器无 rospy，识别链路整组跳过）。
+
+### 5.2 跳过规则
+
+识别链路用 `ImportError` 作为唯一跳过理由，且跳过原因会写明缺哪个依赖：
+
+```text
+缺少依赖 rospy（No module named 'rospy'）
+```
+
+依赖齐全但 `identify_service` 自身有语法/名称错误时，导入会直接失败、
+用例报 error，不会被当成「环境不可用」静默跳过。
 
 任务书用例：
 
@@ -230,6 +249,8 @@ class ImageDescription(NamedTuple):
 ```python
 from scene_review import success, failure, display_result, ReviewLogger
 
+logger = ReviewLogger()  # 默认落在 temp/scene_review/review.jsonl
+
 desc = success('盘子里有 2 个苹果，吃掉 1 个，还剩几个苹果？',
                '白色题卡立在桌面中央，背景是浅灰色地面',
                elapsed_time=2.35)
@@ -310,3 +331,15 @@ bad.error                # '网络异常：连接超时 8.0s'
 - 展示层输出为纯文本，尚未提供 Web/图形界面（P2 范围）；
 - `scene_review` 包本身不做识别与选靶；识别节点按「场景 → 编号」驱动靶位（第 8 节），
   但识别效果依赖豆包模型与现场光照，需实机验证后才能认为具备场景识别能力。
+## 10. 实机验收记录
+
+未填写的项一律按「未验证」处理，不要用单元测试结果代替实机结论。
+
+| 项目 | 验收方法 | 结果 | 日期 |
+|---|---|---|---|
+| 场景标签稳定性 | `identify_service.py --once` 同一张图连跑 5 次，标签应一致 | 未执行 | — |
+| 三类场景判定 | 火焰 / 小溪 / 草地 各 3 张，统计误判 | 未执行 | — |
+| 识别耗时 | 读日志 `elapsed_time`，需 < 17 s | 未执行 | — |
+| 编号联动 | `/vision_result` 与 `temp/identify_result.json` 的 code 一致 | 未执行 | — |
+| 播报链路 | 断网触发播报，确认上报 `ERROR:` 而非成功 | 未执行 | — |
+| 干净构建 | `rm -rf build devel && catkin_make` 后 TTS 节点重编 | 未执行 | — |

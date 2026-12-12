@@ -297,6 +297,13 @@ def answer_number(result):
     return int(match.group()) if match else None
 
 
+def _error_text(error, default):
+    """把 error 统一成字符串：可能是 None/空串/异常对象，避免 json 序列化或日志出错"""
+    if error is None or error == '':
+        return default
+    return error if isinstance(error, str) else str(error)
+
+
 def build_record(result, cost, error=''):
     """组装 schema 2.0 结果记录，并保留旧字段供 navi / nav_end 读取
 
@@ -316,10 +323,10 @@ def build_record(result, cost, error=''):
 
     if not question:
         status = 'failed'
-        error_text = error or '内容无法理解：模型未返回题目原文'
+        error_text = _error_text(error, '内容无法理解：模型未返回题目原文')
     elif code is None:
         status = 'failed'
-        error_text = error or '内容无法理解：场景不属于 火焰/小溪/草地'
+        error_text = _error_text(error, '内容无法理解：场景不属于 火焰/小溪/草地')
     else:
         status = 'success'
         error_text = None

@@ -16,17 +16,27 @@ SCRIPTS_DIR = os.path.abspath(os.path.join(TESTS_DIR, '..', 'scripts'))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-try:
-    import rospy  # noqa: F401
-    import cv2  # noqa: F401
-    from sensor_msgs.msg import Image  # noqa: F401
-    from std_srvs.srv import Trigger  # noqa: F401
-    HAS_ROS = True
-except Exception:  # pragma: no cover - 无 ROS 环境（如 Windows 评审机）
-    HAS_ROS = False
+def _missing_dependency():
+    """返回缺失依赖的说明；依赖齐全时返回空串。
 
-if HAS_ROS:
+    只把 ImportError（依赖没装 / 装坏）当作跳过的理由：依赖齐全但
+    identify_service 自身有语法或名称错误时，让 import 直接失败，
+    不用 ``except Exception`` 把真实缺陷伪装成「环境不可用」。
+    """
+    for name in ('rospy', 'cv2', 'sensor_msgs.msg', 'std_srvs.srv'):
+        try:
+            __import__(name, fromlist=['_'])
+        except ImportError as exc:
+            return '缺少依赖 %s（%s）' % (name, exc)
+    return ''
+
+
+SKIP_REASON = _missing_dependency()
+
+if not SKIP_REASON:
     import identify_service as service
+
+requires_ros = unittest.skipUnless(not SKIP_REASON, SKIP_REASON or '需要 ROS/cv2 环境')
 
 RAW_OK = (
     '题目：盘子里有 2 个苹果，吃掉 1 个，还剩几个苹果？\n'
@@ -36,7 +46,7 @@ RAW_OK = (
 )
 
 
-@unittest.skipUnless(HAS_ROS, '需要 ROS/cv2 环境（identify_service 依赖）')
+@requires_ros
 class TestPromptAndMapping(unittest.TestCase):
 
     def test_prompt_asks_for_scene_classes(self):
@@ -54,7 +64,7 @@ class TestPromptAndMapping(unittest.TestCase):
         self.assertEqual(service.SCHEMA_VERSION, '2.0')
 
 
-@unittest.skipUnless(HAS_ROS, '需要 ROS/cv2 环境（identify_service 依赖）')
+@requires_ros
 class TestNormalizeScene(unittest.TestCase):
 
     def test_exact_labels(self):
@@ -82,7 +92,7 @@ class TestNormalizeScene(unittest.TestCase):
         self.assertEqual(service.normalize_scene(' 小溪，'), '小溪')
 
 
-@unittest.skipUnless(HAS_ROS, '需要 ROS/cv2 环境（identify_service 依赖）')
+@requires_ros
 class TestParseResult(unittest.TestCase):
 
     def test_parse_normal_response(self):
@@ -115,7 +125,7 @@ class TestParseResult(unittest.TestCase):
         self.assertEqual(result['answer'], '5')
 
 
-@unittest.skipUnless(HAS_ROS, '需要 ROS/cv2 环境（identify_service 依赖）')
+@requires_ros
 class TestBuildRecord(unittest.TestCase):
 
     def test_success_record_matches_schema(self):
@@ -149,12 +159,19 @@ class TestBuildRecord(unittest.TestCase):
         self.assertEqual(record['status'], 'failed')
         self.assertIn('题目原文', record['error'])
 
+    def test_error_object_is_stringified(self):
+        """error 传异常对象时不能崩，也不能把对象写进 JSON。"""
+        record = service.build_record({}, 0.2, error=TimeoutError('连接超时'))
+        self.assertEqual(record['status'], 'failed')
+        self.assertEqual(record['error'], '连接超时')
+        json.dumps(record, ensure_ascii=False)
+
     def test_answer_number_handles_negative_and_missing(self):
         self.assertEqual(service.answer_number({'answer': ' -3 '}), -3)
         self.assertIsNone(service.answer_number({'answer': '无'}))
 
 
-@unittest.skipUnless(HAS_ROS, '需要 ROS/cv2 环境（identify_service 依赖）')
+@requires_ros
 class TestSpeechAndReport(unittest.TestCase):
 
     def test_is_valid_requires_question_and_code(self):
@@ -179,7 +196,7 @@ class TestSpeechAndReport(unittest.TestCase):
         self.assertNotIn('水果', text)
 
 
-@unittest.skipUnless(HAS_ROS, '需要 ROS/cv2 环境（identify_service 依赖）')
+@requires_ros
 class TestSaveResult(unittest.TestCase):
 
     def setUp(self):
