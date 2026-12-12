@@ -1,5 +1,5 @@
 ### 全自动比赛流程（当前启用）：
-### 逆时针+90度 -> 识别 -> 播报 -> 三个点位打靶 -> 终点播报 ###
+### 前进0.7m -> 逆时针+90度 -> 后退0.1m -> 识别 -> 播报 -> 三个点位打靶 -> 终点播报 ###
 gnome-terminal --window -e 'bash -c "roscore; exec bash"' \
 --tab -e 'bash -c "sleep 4;  source ~/781030/devel/setup.bash; roslaunch abot_bringup robot_with_imu.launch; exec bash"' \
 --tab -e 'bash -c "sleep 10; source ~/781030/devel/setup.bash; roslaunch robot_slam navigation.launch; exec bash"' \

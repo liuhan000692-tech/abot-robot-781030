@@ -88,10 +88,13 @@ STARTUP_ROTATE_RETRIES = 2
 STARTUP_SETTLE_TIME = 1.0
 STARTUP_STABLE_WINDOW = 0.4
 STARTUP_STABLE_DELTA_DEG = 0.5
-# 启动行为（识别前）：先向前直线行走 70 cm，到位后再旋转自身角度、再开始图片识别。
-# 前进用 /odom 位移闭环（复用 move_by_odom），不改变启动阶段状态机与后续流程。
+# 启动行为（识别前）：先向前直线行走 70 cm，再原地旋转 90°，再后退 10 cm，最后开始图片识别。
+# 前进/后退都用 /odom 位移闭环（复用 move_by_odom），不改变后续打靶流程。
 STARTUP_MOVE_DIST_M = 0.70   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
 STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前），可用 ~startup_move_speed 覆盖
+# 旋转之后的后退距离：后退沿「旋转后的车头反方向」，目的是把题卡整体拉进画面
+STARTUP_BACK_DIST_M = 0.10   # 启动后退距离（米），可用 ~startup_back_dist 覆盖（填 0 即不后退）
+STARTUP_BACK_SPEED = 0.15    # 启动后退速度（m/s），可用 ~startup_back_speed 覆盖
 # 走不满目标距离时的处置门限：只有「几乎没动」才终止整个流程；
 # 差几厘米继续旋转+识图（相机视野能覆盖），打滑 1~2 cm 不该让整局报废
 STARTUP_MOVE_MIN_M = 0.05
@@ -106,6 +109,7 @@ SPEECH_WAIT_SEC = 11.0
 STARTUP_PHASE_BOOT = 'BOOT'
 STARTUP_PHASE_ROTATING = 'ROTATING'
 STARTUP_PHASE_ROTATED = 'ROTATED'
+STARTUP_PHASE_BACKING = 'BACKING'
 STARTUP_PHASE_RECOGNIZING = 'RECOGNIZING'
 STARTUP_PHASE_DONE = 'DONE'
 FIND_AIM_CENTER_PX = 315.0
@@ -242,20 +246,23 @@ def _git_revision():
         except Exception:
             return 'unknown'
 
-def startup_map_pose(init_pose, moved_m, yaw_delta_deg):
-    """把「启动前进 + 启动旋转」补偿到初始位姿（地图系）。
+def startup_map_pose(init_pose, moved_m, yaw_delta_deg, back_m=0.0):
+    """把「启动前进 + 启动旋转 + 启动后退」补偿到初始位姿（地图系）。
 
     init_pose 是任务开始时（前进、旋转之前）的机器人位姿 (x, y, yaw_deg)，
     即 launch 里 initial_pose_* 的含义。前进沿当时的车头方向，按 init_pose[2]
-    投影到地图 x/y；旋转只改航向。两者都必须补：只补旋转会让 AMCL 初值
-    直接偏出前进距离（前进 0.70 m 就偏 0.70 m），容易导致去一号点时撞围挡。
+    投影到地图 x/y；旋转只改航向。
+
+    后退发生在旋转之后，方向是「初始朝向 + 旋转角 + 180°」，所以它既不抵消
+    前进位移，也不改变航向——漏掉这一项，AMCL 初值会线性偏出后退距离。
     """
     x = float(init_pose[0])
     y = float(init_pose[1])
     yaw = float(init_pose[2])
     rad = math.radians(yaw)
-    return [x + float(moved_m) * math.cos(rad),
-            y + float(moved_m) * math.sin(rad),
+    back_rad = math.radians(yaw + float(yaw_delta_deg) + 180.0)
+    return [x + float(moved_m) * math.cos(rad) + float(back_m) * math.cos(back_rad),
+            y + float(moved_m) * math.sin(rad) + float(back_m) * math.sin(back_rad),
             yaw + float(yaw_delta_deg)]
 
 
@@ -1958,12 +1965,36 @@ if __name__ == '__main__':
             sys.exit(1)
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATED, expected=STARTUP_PHASE_ROTATING):
             sys.exit(1)
-        if not navi.set_startup_phase(STARTUP_PHASE_RECOGNIZING, expected=STARTUP_PHASE_ROTATED):
+        rospy.loginfo('启动旋转完成且姿态稳定')
+    # 旋转后、识别前：再后退一段（默认 10 cm），把题卡整体拉进画面
+    back_moved = 0.0
+    did_back = False
+    if do_vision:
+        startup_back_dist = float(rospy.get_param('~startup_back_dist', STARTUP_BACK_DIST_M))
+        if startup_back_dist > 1e-3:
+            startup_back_speed = float(rospy.get_param(
+                '~startup_back_speed',
+                rospy.get_param('~startup_move_speed', STARTUP_BACK_SPEED)))
+            rospy.loginfo('[启动后退] 目标 %.2f m，速度 %.2f m/s（参数 ~startup_back_dist / ~startup_back_speed）' % (
+             startup_back_dist, startup_back_speed))
+            if not navi.set_startup_phase(
+                    STARTUP_PHASE_BACKING,
+                    expected=STARTUP_PHASE_ROTATED if do_startup_rotate else STARTUP_PHASE_BOOT):
+                sys.exit(1)
+            did_back = True
+            # 后退距离小（10 cm 量级），容差收严到 1 cm，否则 2 cm 容差就是 20% 误差
+            back_moved = navi.move_by_odom(-startup_back_speed, 0.0, startup_back_dist,
+                                           tol_m=0.01, log_tag='启动后退')
+            if back_moved < startup_back_dist - END_MOVE_TOL_M:
+                # 退不满不影响识别（只是视野稍近），但要留痕便于现场排查
+                rospy.logwarn('[启动后退] 未退满目标距离（实际 %.3f / 目标 %.3f m），继续识图' % (
+                 back_moved, startup_back_dist))
+    if do_vision:
+        phase_before_vision = (STARTUP_PHASE_BACKING if did_back else
+                               (STARTUP_PHASE_ROTATED if do_startup_rotate else STARTUP_PHASE_BOOT))
+        if not navi.set_startup_phase(STARTUP_PHASE_RECOGNIZING, expected=phase_before_vision):
             sys.exit(1)
-        rospy.loginfo('启动旋转完成且姿态稳定，开始图像识别')
-    elif do_vision:
-        if not navi.set_startup_phase(STARTUP_PHASE_RECOGNIZING, expected=STARTUP_PHASE_BOOT):
-            sys.exit(1)
+        rospy.loginfo('启动动作完成（前进 %.3f m / 后退 %.3f m），开始图像识别' % (moved, back_moved))
     vision_data = None
     if NAV_ONLY:
         print '[仅导航模式] 跳过视觉识别，仅执行到达固定点位'
@@ -1989,11 +2020,12 @@ if __name__ == '__main__':
          float(rospy.get_param('~initial_pose_y', 0.0)),
          float(rospy.get_param('~initial_pose_yaw', 0.0))]
         yaw_delta = navi.odom_yaw_delta_deg()
-        # 前进位移与旋转增量都要补偿：只补旋转会让 AMCL 初值直接偏出 moved
-        start_pose = startup_map_pose(init_pose, moved, yaw_delta)
+        # 前进位移、旋转增量、后退位移都要补偿：漏任何一项 AMCL 初值都会偏出对应距离
+        start_pose = startup_map_pose(init_pose, moved, yaw_delta, back_m=back_moved)
         navi.set_pose(start_pose)
-        rospy.loginfo('已发布初始位姿：x=%.2f y=%.2f yaw=%.1f（启动前进补偿 %.3f m，启动旋转补偿 %.1f 度）' % (
-         start_pose[0], start_pose[1], start_pose[2], moved, yaw_delta))
+        rospy.loginfo('已发布初始位姿：x=%.2f y=%.2f yaw=%.1f（启动前进补偿 %.3f m，'
+                      '启动后退补偿 %.3f m，启动旋转补偿 %.1f 度）' % (
+         start_pose[0], start_pose[1], start_pose[2], moved, back_moved, yaw_delta))
     deadline = rospy.get_time() + 15.0
     while not navi.amcl_ready and rospy.get_time() < deadline and not rospy.is_shutdown():
         rospy.sleep(0.2)

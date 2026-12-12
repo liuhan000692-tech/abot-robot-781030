@@ -1,8 +1,11 @@
 <launch>
-  <!-- 现场可直接用命令行覆盖，无需改文件：
-       roslaunch robot_slam multi_goal.launch startup_move_dist:=0.75 startup_move_speed:=0.12 -->
+  <!-- 启动流程：前进 -> 旋转 +90° -> 后退 -> 识别 -> 播报靶位 -> 三个点位打靶
+       现场可直接用命令行覆盖，无需改文件：
+       roslaunch robot_slam multi_goal.launch startup_move_dist:=0.75 startup_back_dist:=0.10 -->
   <arg name="startup_move_dist" default="0.70"/>
   <arg name="startup_move_speed" default="0.15"/>
+  <arg name="startup_back_dist" default="0.10"/>
+  <arg name="startup_back_speed" default="0.15"/>
 
   <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
       <param name="goalListX" value=" 1.2915, 1.2915, 1.2915, 0.318, 0.10,0.10,0.10"/>
@@ -15,8 +18,8 @@
       <param name="initial_pose_y" value="0.0"/>
       <param name="initial_pose_yaw" value="0.0"/>
 
-      <!-- 识别前：先原地逆时针旋转 +90 度，稳定后触发识别
-           （navi.py 中 STARTUP_ROTATE_BEFORE_VISION=True） -->
+      <!-- 识别前：先原地逆时针旋转 +90 度，稳定后再后退（见下方 startup_back_dist），
+           之后才触发识别（navi.py 中 STARTUP_ROTATE_BEFORE_VISION=True） -->
       <param name="startup_rotate_speed" value="0.5"/>
       <param name="startup_rotate_tolerance" value="1.5"/>
       <param name="startup_rotate_timeout" value="12.0"/>
@@ -31,6 +34,13 @@
            标定出的距离直接用 startup_move_dist:=<值> 覆盖，不必改本文件。 -->
       <param name="startup_move_dist" value="$(arg startup_move_dist)"/>
       <param name="startup_move_speed" value="$(arg startup_move_speed)"/>
+
+      <!-- 启动后退：旋转结束、识别开始之前再往后倒一段（默认 10 cm），
+           沿「旋转后的车头反方向」，把题卡整体拉进画面。
+           填 0 即取消后退；后退位移会一并补偿进 /initialpose，
+           与前进不是同一方向（差 90°），不能相互抵消。 -->
+      <param name="startup_back_dist" value="$(arg startup_back_dist)"/>
+      <param name="startup_back_speed" value="$(arg startup_back_speed)"/>
 
       <!-- 语音话术：按赛前公布的统一内容逐字修改，内容错误不得分。
            speech_wait_sec 必须大于 tts_subscribe 的硬超时（~tts_timeout，默认 10 s），
