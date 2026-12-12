@@ -1,4 +1,9 @@
 <launch>
+  <!-- 现场可直接用命令行覆盖，无需改文件：
+       roslaunch robot_slam multi_goal.launch startup_move_dist:=0.75 startup_move_speed:=0.12 -->
+  <arg name="startup_move_dist" default="0.70"/>
+  <arg name="startup_move_speed" default="0.15"/>
+
   <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
       <param name="goalListX" value=" 1.2915, 1.2915, 1.2915, 0.318, 0.10,0.10,0.10"/>
       <param name="goalListY" value="   -0.43529, -1.6544, -2.9508, -3.005, -1.0,-2.10,-1.0"/>
@@ -21,9 +26,11 @@
            0.70 m = 上一版 0.60 m 再前移 10 cm（相对最初 0.40 m 为 +75%），
            题卡在画面里约为 0.60 m 时的 1.17 倍。
            标定标准：题卡居中、占画面宽 50%~75%、小字不裁边，且车体与围挡留 ≥15 cm。
-           速度 0.25~0.30 m/s 可省 1.5~2 s，但需台架确认不打滑、停车不过冲后再改。 -->
-      <param name="startup_move_dist" value="0.70"/>
-      <param name="startup_move_speed" value="0.15"/>
+           速度 0.25~0.30 m/s 可省 1.5~2 s，但需台架确认不打滑、停车不过冲后再改。
+           现场试值：rosrun robot_slam startup_move_calib.py（小步前进 + 抓图 + 累计里程），
+           标定出的距离直接用 startup_move_dist:=<值> 覆盖，不必改本文件。 -->
+      <param name="startup_move_dist" value="$(arg startup_move_dist)"/>
+      <param name="startup_move_speed" value="$(arg startup_move_speed)"/>
 
       <!-- 语音话术：按赛前公布的统一内容逐字修改，内容错误不得分。
            speech_wait_sec 必须大于 tts_subscribe 的硬超时（~tts_timeout，默认 10 s），
