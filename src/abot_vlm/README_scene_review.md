@@ -4,12 +4,13 @@
 
 ## 1. 范围说明
 
-本模块**只做四件事**：
+本模块**只做五件事**：
 
 1. 定义展示层的结果数据结构（`schema_version 2.0`）；
-2. 校验一条结果是否完整、可用于展示；
-3. 把结果 JSON 打印到终端供人工检查；
-4. 把通过校验的结果追加写入本地复核日志。
+2. 定义独立图文理解工具的输出结构（通用场景描述，见第 7 节）；
+3. 校验一条结果是否完整、可用于展示；
+4. 把结果 JSON 打印到终端供人工检查；
+5. 把通过校验的结果追加写入本地复核日志。
 
 **明确不包含**：
 
@@ -28,12 +29,14 @@ src/abot_vlm/
 │   ├── result_schema.py      # 数据结构 SceneReviewResult + 状态常量
 │   ├── result_validator.py   # validate_result / is_valid_result
 │   ├── result_viewer.py      # display_result / load_result_file / main（CLI）
-│   └── review_logger.py      # ReviewLogger：JSONL 追加 + tail 读回
+│   ├── review_logger.py      # ReviewLogger：JSONL 追加 + tail 读回
+│   └── image_description.py  # 独立图文理解工具的结果结构（通用场景描述）
 ├── tests/
 │   ├── test_result_schema.py
 │   ├── test_result_validator.py
 │   ├── test_result_viewer.py
-│   └── test_review_logger.py
+│   ├── test_review_logger.py
+│   └── test_image_description.py
 └── README_scene_review.md    # 本文件
 ```
 
@@ -136,8 +139,8 @@ entries, skipped = logger.tail(20)
 python3 -m unittest discover -s src/abot_vlm/tests -v
 ```
 
-当前共 **57 条测试全部通过**（第一轮 37 条 + 第二轮 15 条回归 + 第三轮 5 条回归），
-在 Python 3.9 与 Python 3.6.9 上各跑一遍均通过。
+当前共 **67 条测试全部通过**（复核模块 57 条：第一轮 37 + 第二轮 15 + 第三轮 5；
+图文理解数据结构 10 条），在 Python 3.9 与 Python 3.6.9 上各跑一遍均通过。
 
 任务书用例：
 
@@ -181,9 +184,78 @@ python3 -m unittest discover -s src/abot_vlm/tests -v
 - Ubuntu 18.04 自带 Python 3.6 没有 `dataclasses` 标准库，`result_schema.py` 内置等价回退实现（字段名、默认值、`to_dict` 行为一致）。
 - 只用标准库（`json` / `math` / `os` / `sys` / `collections` / `unittest`），不依赖 ROS 与第三方包。
 
-## 7. 已知限制
+## 7. 独立图文理解工具的数据约定（image_description.py）
+
+图文理解、结果展示、业务执行三段分离：`image_description` 只负责中间那层的**结果表达**，
+理解实现（模型调用、提示词）属于独立应用，另行开发，不在本仓库模块内。
+
+### 7.1 结构
+
+```python
+from typing import NamedTuple
+
+class ImageDescription(NamedTuple):
+    question_text: str
+    scene_description: str
+    status: str
+    elapsed_time: float
+    error: str
+```
+
+默认值：`question_text=''`、`scene_description=''`、`status='unknown'`、
+`elapsed_time=0.0`、`error=''`。字段顺序即通用结果格式的键顺序。
+
+### 7.2 通用结果格式
+
+```json
+{
+    "question_text": "图片中的题目原文",
+    "scene_description": "图片中的自然环境描述",
+    "status": "success",
+    "elapsed_time": 2.35,
+    "error": ""
+}
+```
+
+`to_dict()` 输出上面 5 个字段；`to_result_dict()` 额外补齐 `schema_version` 并把空
+`error` 收敛为 `null`，从而**直接复用**既有的 `validate_result` / `display_result` /
+`ReviewLogger`，无需改动任何既有代码路径。
+
+### 7.3 用法与异常分类
+
+```python
+from scene_review import success, failure, display_result, ReviewLogger
+
+desc = success('盘子里有 2 个苹果，吃掉 1 个，还剩几个苹果？',
+               '白色题卡立在桌面中央，背景是浅灰色地面',
+               elapsed_time=2.35)
+desc.validate()          # [] 表示可展示
+logger.log(desc.to_result_dict())
+
+bad = failure('network', '连接超时 8.0s', elapsed_time=8.0)
+bad.error                # '网络异常：连接超时 8.0s'
+```
+
+| 分类常量 | 中文标签 | 典型场景 |
+|---|---|---|
+| `ERROR_IMAGE` | 图片读取失败 | 图片打不开、解码失败、没有图像帧 |
+| `ERROR_NETWORK` | 网络异常 | 连接失败、超时、鉴权失败 |
+| `ERROR_CONTENT` | 内容无法理解 | 请求成功但读不出题目/场景 |
+| `ERROR_UNKNOWN` | 未知错误 | 未归类的其它异常 |
+
+失败记录同样必须带原因（schema 层 `status=failed` 要求非空 `error`），
+`failure()` 会自动加上中文类别前缀，日志里可直接按类别检索。
+
+### 7.4 对应测试
+
+`test_image_description.py` 共 10 条：字段顺序与默认值、`to_dict` 格式、
+中文 JSON 往返、成功/失败工厂、失败原因必填、非法状态与耗时、
+以及「同一份记录同时走展示与日志」的复用链路验证。
+
+## 8. 已知限制
 
 - `question_text` / `scene_description` 的内容由调用方填入，本模块不生成、不改写、不做语义判断；
+- `image_description` 只定义结果格式，**不含图像理解实现与提示词**，不能据此认为工具已具备识图能力；
 - 复核日志为纯追加文件，未做按天切分、容量上限与并发写锁（P2 范围）；
 - 展示层输出为纯文本，尚未提供 Web/图形界面（P2 范围）；
 - 本模块不涉及识别、选靶与射击，不能据此认为机器狗已具备新版场景识别能力。

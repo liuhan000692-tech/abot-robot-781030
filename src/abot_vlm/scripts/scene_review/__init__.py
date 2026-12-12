@@ -5,6 +5,9 @@
 识别模型、场景到靶位的映射、射击联动都不在本模块内。
 """
 
+from .image_description import (ERROR_CONTENT, ERROR_IMAGE, ERROR_LABELS,
+                                ERROR_NETWORK, ERROR_UNKNOWN, ImageDescription,
+                                failure, success)
 from .result_schema import (SCHEMA_VERSION, STATUS_FAILED, STATUS_SUCCESS,
                             STATUS_UNKNOWN, VALID_STATUS, SceneReviewResult)
 from .result_validator import format_errors, is_valid_result, validate_result
@@ -18,6 +21,14 @@ __all__ = [
     'STATUS_UNKNOWN',
     'VALID_STATUS',
     'SceneReviewResult',
+    'ImageDescription',
+    'success',
+    'failure',
+    'ERROR_IMAGE',
+    'ERROR_NETWORK',
+    'ERROR_CONTENT',
+    'ERROR_UNKNOWN',
+    'ERROR_LABELS',
     'display_result',
     'format_errors',
     'is_valid_result',
