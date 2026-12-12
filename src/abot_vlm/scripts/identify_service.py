@@ -10,7 +10,10 @@ identify_service.py —— 总决赛场景识别节点（豆包视觉大模型�
 
 一次抓图、一次请求，识别两件事：
   1. 题目信息：图片中的完整题目原文 + 计算出的答案
-  2. 场景描述：画面的自然语言描述（题卡位置、背景、可见物体）
+  2. 场景类型：火焰 / 小溪 / 草地（+ 一句话描述），类型直接映射靶位编号
+
+场景 -> 编号（沿用原水果槽位）：
+  火焰 = 6，小溪 = 7，草地 = 8
 
 触发方式（任选）：
   * 启动后自动识别一次（~auto_once，默认 true）
@@ -18,14 +21,13 @@ identify_service.py —— 总决赛场景识别节点（豆包视觉大模型�
   * rosservice call /scene_detection
 
 输出：
-  * 终端分三块打印：题目信息 / 场景描述 / 模型原始返回
-  * 话题 ~result_topic（默认 /vision_result）发布场景描述文本
-  * 话题 ~answer_topic（默认 /vision_answer）发布算术结果
+  * 终端分三块打印：题目信息 / 场景与编号 / 模型原始返回
+  * 话题 ~result_topic（默认 /vision_result）发布场景编号字符串（6/7/8，认不出为空）
+  * 话题 ~answer_topic（默认 /vision_answer）发布算术结果（旋转靶编号）
   * 结果落盘到 temp/identify_result.json（schema 2.0，可直接用
-    scene_review/result_viewer.py 查看）；同时保留 question/answer/fruit/code
-    等旧字段，其中 fruit 恒为空、code 恒为 null（水果映射已下线）
-  * 话题 ~voice_topic（默认 /voiceWords）发布播报文本：答案
-    仅在题目与场景都识别到时播报
+    scene_review/result_viewer.py 查看），同时保留 question/answer/code 等旧字段
+  * 话题 ~voice_topic（默认 /voiceWords）发布播报文本：答案 + 场景 + 编号
+    仅在场景属于三类之一时播报
 ------------------------------------------------------------------
 '''
 import base64
@@ -55,15 +57,31 @@ RESULT_JSON = os.path.join(SAVE_DIR, 'identify_result.json')
 # 落盘后可以直接用 scene_review/result_viewer.py 打开查看
 SCHEMA_VERSION = '2.0'
 
+# 场景 -> 靶位编号：沿用原水果的三个槽位（火焰 6 / 小溪 7 / 草地 8）
+SCENE_CODE = {
+    '火焰': 6,
+    '小溪': 7,
+    '草地': 8,
+}
+
+# 场景关键词：模型不一定严格照抄标签（可能说“篝火”“溪流”“草坪”）。
+# 按固定顺序匹配、火焰优先，避免“草地上的火堆”这类描述被误判成草地。
+SCENE_KEYWORDS = (
+    ('火焰', ('火焰', '篝火', '火堆', '明火')),
+    ('小溪', ('小溪', '溪流', '溪水', '河水')),
+    ('草地', ('草地', '草坪', '草原')),
+)
+
 PROMPT = (
     '请仔细看这张图片，完成两件事：\n'
     '1. 读出图中所有的文字（通常是一道小学数学应用题），并算出答案；\n'
-    '2. 用一两句话描述画面的整体场景：题卡或纸张的位置、背景、画面上还看得见的物体。\n'
-    '   只描述真实看到的内容，不要猜测看不到的部分。\n'
-    '严格按下面三行格式回答，不要输出任何多余内容：\n'
+    '2. 判断图中的场景属于哪一类。候选只有三种：火焰、小溪、草地；'
+    '如果都不是，写“其他”。\n'
+    '严格按下面四行格式回答，不要输出任何多余内容：\n'
     '题目：<图中完整的题目文字>\n'
     '答案：<阿拉伯数字>\n'
-    '场景：<图片的自然语言描述>'
+    '场景：<火焰/小溪/草地/其他>\n'
+    '描述：<一句话描述画面，只写真实看到的内容>'
 )
 
 DEFAULT_MODEL = 'doubao-seed-2-1-pro-260915'
@@ -233,15 +251,32 @@ def field_of(raw, name):
     return ''
 
 
-def parse_result(raw):
-    """返回 dict：question / answer / scene
+def normalize_scene(name):
+    """场景文本 -> 火焰 / 小溪 / 草地；认不出返回空串。
 
-    模型没按格式回答时对应字段为空串，由 build_record 判为 failed，
-    原始返回仍会完整打印，便于现场判断是提示词问题还是图片问题。
+    按 SCENE_KEYWORDS 的固定顺序匹配（火焰优先），
+    这样“草地上的火堆”不会被误判成草地。
+    """
+    text = (name or '').strip().strip('。.,，')
+    if not text:
+        return ''
+    for label, words in SCENE_KEYWORDS:
+        for word in words:
+            if word in text:
+                return label
+    return ''
+
+
+def parse_result(raw):
+    """返回 dict：question / answer / scene（标签）/ description / code
+
+    场景标签认不出时 scene 为空、code 为 None，由 build_record 判为 failed；
+    描述缺省时用场景标签兜底，保证 scene_description 不为空。
     """
     question = field_of(raw, '题目')
     answer = field_of(raw, '答案')
-    scene = field_of(raw, '场景')
+    scene = normalize_scene(field_of(raw, '场景'))
+    description = field_of(raw, '描述')
 
     if not answer:
         nums = re.findall(r'答案[^0-9]{0,6}(\d+)', raw or '')
@@ -251,6 +286,8 @@ def parse_result(raw):
         'question': question,
         'answer': answer,
         'scene': scene,
+        'description': description or scene,
+        'code': SCENE_CODE.get(scene),
     }
 
 
@@ -263,27 +300,35 @@ def answer_number(result):
 def build_record(result, cost, error=''):
     """组装 schema 2.0 结果记录，并保留旧字段供 navi / nav_end 读取
 
-    旧字段说明（水果映射已下线）：
-      * fruit 恒为空串、code 恒为 None —— 移动靶编号不再由识别给出；
-      * answer 仍是算术结果，供需要它的调用方使用；
-      * question / answer_text 保留，避免旧读取方 KeyError。
+    判定规则：
+      * 题目原文缺失 -> failed；
+      * 场景不属于 火焰/小溪/草地 -> failed（没有编号，不能打靶）；
+      * 两者都有 -> success，code 为 6/7/8。
+
+    兼容字段：answer 仍是算术结果；fruit 保留空串（水果映射已下线）；
+    question / answer_text / code 的键与语义保持原样，下游无需改动。
     """
     question = (result.get('question') or '').strip()
-    scene = (result.get('scene') or '').strip()
+    label = result.get('scene') or ''
+    description = (result.get('description') or label).strip()
     answer = answer_number(result)
+    code = SCENE_CODE.get(label)
 
-    if question and scene:
+    if not question:
+        status = 'failed'
+        error_text = error or '内容无法理解：模型未返回题目原文'
+    elif code is None:
+        status = 'failed'
+        error_text = error or '内容无法理解：场景不属于 火焰/小溪/草地'
+    else:
         status = 'success'
         error_text = None
-    else:
-        status = 'failed'
-        error_text = error or '内容无法理解：模型未返回题目或场景描述'
 
     return {
         'schema_version': SCHEMA_VERSION,
         'status': status,
         'question_text': question,
-        'scene_description': scene,
+        'scene_description': description,
         'elapsed_time': round(float(cost), 3),
         'error': error_text,
         # ---- 以下为旧字段，保持键存在，避免 navi / nav_end 读取时 KeyError ----
@@ -291,7 +336,8 @@ def build_record(result, cost, error=''):
         'answer': answer,
         'answer_text': result.get('answer', ''),
         'fruit': '',
-        'code': None,
+        'scene': label,
+        'code': code,
         'stamp': time.time(),
     }
 
@@ -324,9 +370,11 @@ def format_report(result, raw, cost):
         '  答案：%s' % (result.get('answer') or '（未解析到）'),
         '',
         '=' * 58,
-        '[2] 图片中的场景描述',
+        '[2] 图片中的场景',
         '=' * 58,
-        '  场景：%s' % (result.get('scene') or '（未能描述，见下方原始返回）'),
+        '  场景：%s' % (result.get('scene') or '未识别为 火焰/小溪/草地 之一'),
+        '  编号：%s' % (result.get('code') if result.get('code') else '无'),
+        '  描述：%s' % (result.get('description') or '（未能描述，见下方原始返回）'),
         '',
         '=' * 58,
         '[3] 模型原始返回',
@@ -345,20 +393,26 @@ DEFAULT_VOICE_TOPIC = '/voiceWords'
 
 
 def is_valid_result(result):
-    """识别是否成功：题目原文与场景描述都有内容才算可用结果。
+    """识别是否成功：拿到题目原文且有场景编号（6/7/8）才算可用结果。
     失败时仍然落盘并打印，只是不播报。
     """
     return (bool(result)
             and bool((result.get('question') or '').strip())
-            and bool((result.get('scene') or '').strip()))
+            and result.get('code') is not None)
 
 
 def build_speech(result):
-    """播报内容：只念答案。场景描述较长，念出来容易把 TTS 拖过超时。"""
+    """播报内容：答案 + 场景 + 编号（与之前「答案 + 水果 + 编号」等长，不会拖时）。"""
+    parts = []
     answer = (result.get('answer') or '').strip()
     if answer:
-        return '答案是%s' % answer
-    return '场景识别完成'
+        parts.append('答案是%s' % answer)
+
+    label = result.get('scene') or ''
+    if label and result.get('code') is not None:
+        parts.append('场景是%s，编号%d' % (label, result['code']))
+
+    return '，'.join(parts) if parts else '场景识别完成'
 
 
 def wait_for_subscriber(pub, timeout):
@@ -422,7 +476,7 @@ class CardRecognizer(object):
         self._auto_done = False
         self._busy = False
         self._trigger = threading.Event()
-        self._last = {'question': '', 'answer': '', 'scene': ''}
+        self._last = {'question': '', 'answer': '', 'scene': '', 'description': '', 'code': None}
 
         # 结果话题加 latch：后启动的 navi / nav_end 也能拿到最后一帧结果
         self.pub = rospy.Publisher(self.result_topic, String, queue_size=10, latch=True)
@@ -439,12 +493,12 @@ class CardRecognizer(object):
         rospy.loginfo('=' * 58)
         rospy.loginfo('题卡识别节点已启动')
         rospy.loginfo('  图像话题: %s' % self.image_topic)
-        rospy.loginfo('  结果话题: %s（场景描述）' % self.result_topic)
+        rospy.loginfo('  结果话题: %s（场景编号）' % self.result_topic)
         rospy.loginfo('  答案话题: %s（算术结果）' % self.answer_topic)
         rospy.loginfo('  结果文件: %s（schema %s）' % (RESULT_JSON, SCHEMA_VERSION))
         rospy.loginfo('  语音话题: %s（%s）' % (self.voice_topic, '开启' if self.voice_enable else '关闭'))
         rospy.loginfo('  模型    : %s' % self.model)
-        rospy.loginfo('  识别内容: 题目原文 + 场景描述（水果识别与编号映射已下线）')
+        rospy.loginfo('  场景映射: %s' % ', '.join('%s=%d' % (k, v) for k, v in SCENE_CODE.items()))
         rospy.loginfo('  触发方式: %s / rosparam set /detect 1 / rosservice call /scene_detection'
                       % ('启动自动识别一次' if self.auto_once else '仅手动触发'))
         rospy.loginfo('=' * 58)
@@ -482,9 +536,9 @@ class CardRecognizer(object):
             self._trigger.set()
 
     def _on_service(self, _req):
-        scene = (self._last.get('scene') or '').strip()
-        if scene:
-            return TriggerResponse(success=True, message=scene)
+        code = self._last.get('code')
+        if code is not None:
+            return TriggerResponse(success=True, message=str(code))
         self._trigger.set()
         return TriggerResponse(success=False, message='识别中')
 
@@ -535,17 +589,18 @@ class CardRecognizer(object):
             # 数据存储：schema 2.0 场景记录（含兼容旧读取方的字段）
             save_result(result, cost)
 
-            # 场景描述发布到 /vision_result（话题语义由「水果编号」改为「场景描述」）
-            self.pub.publish(String(data=result.get('scene') or ''))
+            # 场景编号发布到 /vision_result（6/7/8，认不出为空）
+            code = result.get('code')
+            self.pub.publish(String(data='' if code is None else str(code)))
             answer = answer_number(result)
             if answer is not None:
                 self.answer_pub.publish(Int32(data=answer))
 
-            # 播报：题目与场景都识别到才播，内容 = 答案
+            # 播报：拿到场景编号才播，内容 = 答案 + 场景 + 编号
             if not self.voice_enable:
                 return
             if not is_valid_result(result):
-                rospy.loginfo('未识别到有效题目/场景，跳过语音播报')
+                rospy.loginfo('未识别到有效场景编号，跳过语音播报')
                 return
             self._speak_async(build_speech(result))
         finally:
@@ -622,7 +677,7 @@ def run_once(opts):
     print('[场景识别] 一次性模式（豆包视觉大模型）', flush=True)
     print('  图像话题: %s（最长 %.0f 秒）' % (topic, timeout), flush=True)
     print('  模型    : %s' % model, flush=True)
-    print('  识别内容: 题目原文 + 场景描述（水果识别与编号映射已下线）', flush=True)
+    print('  场景映射: %s' % ', '.join('%s=%d' % (k, v) for k, v in SCENE_CODE.items()), flush=True)
     print('=' * 58, flush=True)
 
     grabber = FrameGrabber(topic)
@@ -666,16 +721,19 @@ def run_once(opts):
 
     # 数据存储 + 话题发布：场景记录（schema 2.0）+ 算术结果
     data = save_result(result, cost)
+    code = result.get('code')
     answer = answer_number(result)
     answer_pub = rospy.Publisher('/vision_answer', Int32, queue_size=1, latch=True)
-    scene_pub = rospy.Publisher('/vision_result', String, queue_size=1, latch=True)
-    scene_pub.publish(String(data=result.get('scene') or ''))
+    code_pub = rospy.Publisher('/vision_result', String, queue_size=1, latch=True)
+    code_pub.publish(String(data='' if code is None else str(code)))
     if answer is not None:
         answer_pub.publish(Int32(data=answer))
     print('识别状态：%s' % (data.get('status') if data else '无'), flush=True)
     print('题目原文：%s' % (data.get('question_text') or '无'), flush=True)
+    print('场景类型：%s' % (data.get('scene') or '未识别为 火焰/小溪/草地 之一'), flush=True)
     print('场景描述：%s' % (data.get('scene_description') or '无'), flush=True)
-    print('算术答案：%s' % (data.get('answer') if data else '无'), flush=True)
+    print('旋转靶编号（算术结果）：%s' % (data.get('answer') if data else '无'), flush=True)
+    print('移动靶编号（场景编号）：%s' % ('%s（%s）' % (code, data.get('scene', '')) if code else '无'), flush=True)
     rospy.sleep(0.5)
 
     # 一次性模式进程很快退出，这里同步播报，确保消息真正发出去

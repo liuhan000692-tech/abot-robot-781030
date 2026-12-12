@@ -142,9 +142,9 @@ entries, skipped = logger.tail(20)
 python3 -m unittest discover -s src/abot_vlm/tests -v
 ```
 
-当前共 **83 条测试通过**（复核模块 57 条：第一轮 37 + 第二轮 15 + 第三轮 5；
-图文理解数据结构 10 条；豆包识别链路 16 条），在 Python 3.9 上全通过；
-Python 3.6.9 上 67 条通过、16 条跳过（该解释器没有 rospy，识别链路用例自动跳过）。
+当前共 **92 条测试通过**（复核模块 57 条：第一轮 37 + 第二轮 15 + 第三轮 5；
+图文理解数据结构 10 条；豆包识别链路 25 条），在 Python 3.9 上全通过；
+Python 3.6.9 上 67 条通过、25 条跳过（该解释器没有 rospy，识别链路用例自动跳过）。
 
 任务书用例：
 
@@ -258,17 +258,26 @@ bad.error                # '网络异常：连接超时 8.0s'
 
 ## 8. 豆包场景识别节点（identify_service.py）
 
-水果识别已下线，改为「题目原文 + 场景描述」：
+水果分类已替换为场景分类，**编号沿用原水果槽位**：
+
+| 场景 | 编号 |
+|---|---|
+| 火焰 | 6 |
+| 小溪 | 7 |
+| 草地 | 8 |
 
 | 项目 | 改动前 | 改动后 |
 |---|---|---|
-| 提示词 | 题目 / 答案 / 水果 | 题目 / 答案 / 场景 |
-| 解析 | `normalize_fruit` + `FRUIT_CODE` | 直接取 题目 / 答案 / 场景 |
-| 话题 `/vision_result` | 水果编号（6/7/8） | 场景描述文本 |
+| 提示词 | 题目 / 答案 / 水果 | 题目 / 答案 / 场景 / 描述 |
+| 解析 | `normalize_fruit` + `FRUIT_CODE` | `normalize_scene` + `SCENE_CODE`（含 篝火/溪流/草坪 等别名） |
+| 话题 `/vision_result` | 水果编号（6/7/8） | 场景编号（6/7/8） |
 | 话题 `/vision_answer` | 算术结果 | 不变 |
 | 服务名 | `/fruit_detection` | `/scene_detection` |
-| 播报 | 答案 + 水果 + 编号 | 只念答案 |
-| 落盘字段 | question / answer / fruit / code | schema 2.0 六个字段 + 上述旧键（`fruit=''`、`code=null`） |
+| 播报 | 答案 + 水果 + 编号 | 答案 + 场景 + 编号 |
+| 落盘字段 | question / answer / fruit / code | schema 2.0 六个字段 + 旧键（`code` 重新有值，`fruit=''`） |
+
+判定规则：题目原文缺失、或场景不属于三类之一时，`status=failed`、`code=null`，
+`error` 写明原因（不会凭空给编号）。
 
 落盘示例（`temp/identify_result.json`，可被 `result_viewer.py` 直接打开）：
 
@@ -277,22 +286,21 @@ bad.error                # '网络异常：连接超时 8.0s'
     "schema_version": "2.0",
     "status": "success",
     "question_text": "盘子里有 2 个苹果，吃掉 1 个，还剩几个苹果？",
-    "scene_description": "白色题卡立在浅灰色桌面上，右侧能看到黑色边框。",
+    "scene_description": "深色背景中一堆木柴正在燃烧，火苗很高。",
     "elapsed_time": 2.346,
     "error": null,
     "question": "……",
     "answer": 1,
     "answer_text": "1",
     "fruit": "",
-    "code": null,
+    "scene": "火焰",
+    "code": 6,
     "stamp": 1797076088.03
 }
 ```
 
-**执行侧影响**：`navi.apply_vision_targets()` 与 `nav_end.apply_target_ids()` 仍要求
-`answer` 和 `code` 同时存在，而 `code` 现在恒为 `null`，因此整条自动流程会在识别结束后
-报「识别结果不完整」并退出。这是「水果 → 编号」映射下线后的预期结果，
-需要业务侧给出新的编号来源后才能恢复自动打靶。
+由于 `code` 恢复为 6/7/8，`navi.apply_vision_targets()` 与 `nav_end.apply_target_ids()`
+**无需改动**即可继续工作：旋转靶编号取算术答案，移动靶编号取场景编号。
 
 ## 9. 已知限制
 
@@ -300,4 +308,5 @@ bad.error                # '网络异常：连接超时 8.0s'
 - `image_description` 只定义结果格式，**不含图像理解实现与提示词**，不能据此认为工具已具备识图能力；
 - 复核日志为纯追加文件，未做按天切分、容量上限与并发写锁（P2 范围）；
 - 展示层输出为纯文本，尚未提供 Web/图形界面（P2 范围）；
-- 本模块不涉及识别、选靶与射击，不能据此认为机器狗已具备新版场景识别能力。
+- `scene_review` 包本身不做识别与选靶；识别节点按「场景 → 编号」驱动靶位（第 8 节），
+  但识别效果依赖豆包模型与现场光照，需实机验证后才能认为具备场景识别能力。
