@@ -101,6 +101,42 @@ class TestLoadResultFile(unittest.TestCase):
         self.assertIsNone(data)
         self.assertIn('读取失败', error)
 
+    def test_json_null_gives_chinese_error(self):
+        """顶层 null 能解析成功但不是结果记录，不能只打印一个 None。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'null.json')
+            with open(path, 'w', encoding='utf-8') as fp:
+                fp.write('null')
+            data, error = load_result_file(path)
+        self.assertIsNone(data)
+        self.assertIn('必须包含 JSON 对象', error)
+        self.assertIn('NoneType', error)
+
+    def test_non_object_json_rejected(self):
+        for payload, typename in (('[]', 'list'), ('123', 'int'), ('"text"', 'str')):
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, 'payload.json')
+                    with open(path, 'w', encoding='utf-8') as fp:
+                        fp.write(payload)
+                    data, error = load_result_file(path)
+                self.assertIsNone(data)
+                self.assertIn('必须包含 JSON 对象', error)
+                self.assertIn(typename, error)
+
+    def test_nan_in_file_is_rejected(self):
+        """json 默认接受 NaN，但那是非法 JSON；读取时必须当解析失败处理。"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'nan.json')
+            with open(path, 'w', encoding='utf-8') as fp:
+                fp.write('{"schema_version": "2.0", "status": "success", '
+                         '"question_text": "a", "scene_description": "b", '
+                         '"elapsed_time": NaN, "error": null}')
+            data, error = load_result_file(path)
+        self.assertIsNone(data)
+        self.assertIn('JSON 解析失败', error)
+        self.assertIn('NaN', error)
+
 
 class TestMain(unittest.TestCase):
 
@@ -130,6 +166,18 @@ class TestMain(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(main([]), 1)
             self.assertEqual(main(['a.json', 'b.json']), 1)
+
+    def test_main_reports_object_requirement_for_null(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'null.json')
+            with open(path, 'w', encoding='utf-8') as fp:
+                fp.write('null')
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main([path]), 1)
+        text = out.getvalue()
+        self.assertIn('必须包含 JSON 对象', text)
+        self.assertNotIn('None\n', text)
 
     def test_main_returns_1_for_invalid_data(self):
         with tempfile.TemporaryDirectory() as directory:

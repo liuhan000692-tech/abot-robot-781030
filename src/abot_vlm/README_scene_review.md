@@ -52,16 +52,20 @@ src/abot_vlm/
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| 字段 | 类型 | 规则 |
 |---|---|---|
-| `schema_version` | str | 固定 `"2.0"`，缺失或空串视为无效 |
+| `schema_version` | str | **必须严格等于 `"2.0"`**；`"1.0"`、`"abc"`、`""`、数字 `2.0` 一律拒绝 |
 | `status` | str | 只能是 `success` / `failed` / `unknown` |
-| `question_text` | str | 题目原文；`status=success` 时必填 |
-| `scene_description` | str | 场景自然语言描述；`status=success` 时必填 |
-| `elapsed_time` | number | 耗时（秒），必须有限且 ≥ 0，`bool` 不算合法数值 |
-| `error` | str \| null | 失败原因；`status=failed` 时建议填写 |
+| `question_text` | str | `success` 时必须非空；其它状态可缺省，但提供时必须是字符串 |
+| `scene_description` | str | 同上 |
+| `elapsed_time` | number | 必须有限、≥ 0；`bool`、`NaN`/`Infinity`、超出 float 范围的超大整数都拒绝 |
+| `error` | str \| null | `success`/`unknown` 可为 null；**`failed` 时必须是非空字符串** |
 
-`status=failed` 是**合法记录**：允许题目/场景文本为空，但必须能说明失败原因。
+各状态的约束：
+
+- `success`：`question_text` 与 `scene_description` 都必须是非空文本；
+- `failed`：文本字段可以为空，但必须给出非空的 `error` 说明失败原因；
+- `unknown`：所有文本字段都可以为空，`error` 也可以为 null。
 
 ## 4. 用法
 
@@ -69,10 +73,10 @@ src/abot_vlm/
 
 ```bash
 python3 src/abot_vlm/scripts/scene_review/result_viewer.py result.json
-echo $?    # 0=展示成功；1=数据不完整/文件读不到/JSON 损坏
+echo $?    # 0=展示成功；1=数据不完整/文件读不到/JSON 损坏/顶层不是对象
 ```
 
-输出示例：
+正常输出：
 
 ```text
 ==================================================
@@ -83,6 +87,12 @@ echo $?    # 0=展示成功；1=数据不完整/文件读不到/JSON 损坏
 场景描述： 白色题卡立在桌子中央，右侧有一个收纳盒
 执行耗时： 1.42 秒
 ==================================================
+```
+
+异常输入会给出中文提示而不是裸的 Python 值，例如文件内容为 `null` 时：
+
+```text
+结果文件必须包含 JSON 对象（顶层应是 {...}），实际为 NoneType
 ```
 
 ### 4.2 作为包调用
@@ -103,6 +113,17 @@ logger.log(data)                 # 校验失败抛 ValueError，且不会写入�
 entries, skipped = logger.tail(20)
 ```
 
+写入与读取的健壮性约定：
+
+| 场景 | 行为 |
+|---|---|
+| 上次写入中断，最后一行没有换行 | 追加前先补 `\n`，新记录不会被拼进残行 |
+| 数据含 `NaN` / `Infinity` | 严格 JSON 序列化（`allow_nan=False`）直接拒绝，不写出坏行 |
+| 日志某行是非法 UTF-8 | 只跳过该行并计入 `skipped`，整个 `tail()` 不抛异常 |
+| 日志某行是 `null`、`{}`、数组或结构错误 | 解析后再过 `validate_result`，判定为损坏并计入 `skipped` |
+| 日志很长 | 用 `deque(maxlen=limit)` 只保留最近 `limit` 条，不把历史全部读进内存 |
+| 日志文件为 `NaN` 字面量 | 读取时按 JSON 语法错误处理（`parse_constant` 拒绝） |
+
 日志目录位于 `src/abot_vlm/temp/` 之下，已被 `.gitignore` 忽略，不会误提交。
 
 ## 5. 自动化测试
@@ -111,29 +132,45 @@ entries, skipped = logger.tail(20)
 python3 -m unittest discover -s src/abot_vlm/tests -v
 ```
 
-覆盖任务书要求的用例：
+当前共 **52 条测试全部通过**（第一轮 37 条 + 第二轮 15 条回归）。
+
+任务书用例：
 
 | 编号 | 测试内容 | 对应用例 | 结果 |
 |---|---|---|---|
 | T01 | 正常中文结果 | `test_t01_display_normal_chinese_result`、`test_t01_valid_result_has_no_error` | 通过 |
-| T02 | 空场景描述 | `test_t02_empty_scene_description*`（viewer + validator） | 通过 |
-| T03 | 空题目文字 | `test_t03_empty_question_text*`（viewer + validator） | 通过 |
+| T02 | 空场景描述 | `test_t02_empty_scene_description*` | 通过 |
+| T03 | 空题目文字 | `test_t03_empty_question_text*` | 通过 |
 | T04 | JSON 格式错误 | `test_t04_malformed_json`、`test_main_returns_1_for_malformed_file` | 通过 |
 | T05 | 文件不存在 | `test_t05_missing_file`、`test_main_returns_1_for_missing_file` | 通过 |
-| T06 | 耗时负数 | `test_t06_negative_elapsed_rejected`（另含 NaN/Inf/字符串/bool） | 通过 |
+| T06 | 耗时负数 | `test_t06_negative_elapsed_rejected`（另含 NaN/Inf/字符串/bool/超大整数） | 通过 |
 | T07 | 状态为失败 | `test_t07_failed_status_shows_reason` | 通过 |
-| T08 | 中文编码 | `test_t08_chinese_round_trip`（`ensure_ascii=False` UTF-8 读写） | 通过 |
+| T08 | 中文编码 | `test_t08_chinese_round_trip` | 通过 |
 
-补充用例：非 dict 输入、非法状态值、`schema_version` 缺失、`error` 类型错误、多错误一次性收集、日志只写合法记录、日志读回跳过损坏行等。当前共 **37 条测试全部通过**。
+第二轮评审问题回归：
+
+| 评审问题 | 回归用例 |
+|---|---|
+| 版本号校验不严格 | `test_schema_version_must_match_exactly` |
+| 残缺末行吞掉下一条记录 | `test_partial_last_line_does_not_swallow_next_record` |
+| 非法 UTF-8 让 `tail()` 崩溃 | `test_invalid_utf8_line_is_skipped_without_raising` |
+| `failed` 缺少错误说明 | `test_failed_status_requires_error_reason` |
+| 顶层 `null` 只打印 `None` | `test_json_null_gives_chinese_error`、`test_main_reports_object_requirement_for_null`、`test_non_object_json_rejected` |
+| 超大整数耗时 `OverflowError` | `test_huge_integer_elapsed_does_not_raise`、`test_huge_int_elapsed_is_rejected` |
+| 非 `success` 状态文本字段类型 | `test_text_fields_type_checked_in_any_status` |
+| `tail()` 未重新校验记录 | `test_null_empty_object_and_array_are_broken` |
+| `NaN` 被写入日志 | `test_nan_in_extra_field_is_rejected`、`test_nan_in_file_is_rejected` |
+| `tail(limit)` 全量驻留内存 | `test_tail_limit_keeps_only_latest`、`test_tail_limit_zero_returns_nothing` |
 
 ## 6. 兼容性
 
-- 目标版本 Python 3（在 3.9 上验证）。
-- Ubuntu 18.04 自带 Python 3.6 没有 `dataclasses` 标准库，`result_schema.py` 内置等价回退实现（字段名、默认值、`to_dict` 行为一致），因此 Melodic 机器上可直接运行。
-- 不依赖第三方库（标准库 `json` / `math` / `os` / `sys` / `unittest` 足够），不依赖 ROS。
+- 目标版本 Python 3，在 Python 3.9 上完成本轮验证。
+- Ubuntu 18.04 自带 Python 3.6 没有 `dataclasses` 标准库，`result_schema.py` 内置等价回退实现（字段名、默认值、`to_dict` 行为一致）。
+- 只用标准库（`json` / `math` / `os` / `sys` / `collections` / `unittest`），不依赖 ROS 与第三方包。
 
 ## 7. 已知限制
 
 - `question_text` / `scene_description` 的内容由调用方填入，本模块不生成、不改写、不做语义判断；
-- 复核日志为纯追加文件，未做按天切分与容量上限（P2 范围）；
-- 展示层输出为纯文本，尚未提供 Web/图形界面（P2 范围）。
+- 复核日志为纯追加文件，未做按天切分、容量上限与并发写锁（P2 范围）；
+- 展示层输出为纯文本，尚未提供 Web/图形界面（P2 范围）；
+- 本模块不涉及识别、选靶与射击，不能据此认为机器狗已具备新版场景识别能力。

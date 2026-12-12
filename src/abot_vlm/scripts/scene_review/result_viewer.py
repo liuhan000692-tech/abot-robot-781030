@@ -20,16 +20,27 @@ except ImportError:  # 以脚本方式单独运行时没有包上下文
 SEPARATOR = '=' * 50
 
 
+def _reject_constant(name):
+    """NaN / Infinity 不是合法 JSON，读到按语法错误处理"""
+    raise ValueError('不支持的数值常量 %s（JSON 规范不允许 NaN/Infinity）' % name)
+
+
 def load_result_file(path):
     """读取一条 JSON 结果，返回 (data, error)；两者必有且仅有一个为 None。"""
     try:
         with open(path, encoding='utf-8') as fp:
-            return json.load(fp), None
+            parsed = json.load(fp, parse_constant=_reject_constant)
     except OSError as exc:
         return None, '读取失败：%s' % exc
     except ValueError as exc:
-        # json.JSONDecodeError 与 UnicodeDecodeError 都是 ValueError 的子类
+        # json.JSONDecodeError、UnicodeDecodeError、parse_constant 抛出的异常都是 ValueError
         return None, 'JSON 解析失败：%s' % exc
+
+    if not isinstance(parsed, dict):
+        # null / 数组 / 标量都能被 json 解析，但不是一条结果记录，不能直接打印 None
+        return None, '结果文件必须包含 JSON 对象（顶层应是 {...}），实际为 %s' % type(parsed).__name__
+
+    return parsed, None
 
 
 def display_result(data, stream=None):

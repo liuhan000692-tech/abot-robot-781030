@@ -76,6 +76,61 @@ class TestReviewLogger(unittest.TestCase):
         self.assertEqual(entries, [])
         self.assertEqual(skipped, 0)
 
+    def _write_raw(self, payload):
+        directory = os.path.dirname(self.path)
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        with open(self.path, 'ab') as fp:
+            fp.write(payload)
+
+    def test_partial_last_line_does_not_swallow_next_record(self):
+        """断电/被杀导致最后一行没写完时，新记录不能被拼进那条残行。"""
+        self._write_raw(json.dumps(VALID_RESULT).encode('utf-8') + b'\n')
+        self._write_raw(b'{"schema_version": "2.0", "status": "suc')
+
+        self.logger.log(dict(VALID_RESULT, elapsed_time=2.5))
+
+        entries, skipped = self.logger.tail(10)
+        self.assertEqual(skipped, 1)
+        self.assertEqual([entry['elapsed_time'] for entry in entries], [2.0, 2.5])
+
+    def test_invalid_utf8_line_is_skipped_without_raising(self):
+        self._write_raw(b'\xff\xfe broken bytes\n')
+        self.logger.log(VALID_RESULT)
+
+        entries, skipped = self.logger.tail()
+        self.assertEqual(skipped, 1)
+        self.assertEqual(len(entries), 1)
+
+    def test_null_empty_object_and_array_are_broken(self):
+        self._write_raw(b'null\n{}\n[]\n')
+
+        entries, skipped = self.logger.tail()
+        self.assertEqual(entries, [])
+        self.assertEqual(skipped, 3)
+
+    def test_tail_limit_keeps_only_latest(self):
+        for index in range(5):
+            self.logger.log(dict(VALID_RESULT, elapsed_time=float(index)))
+
+        entries, skipped = self.logger.tail(limit=2)
+        self.assertEqual(skipped, 0)
+        self.assertEqual([entry['elapsed_time'] for entry in entries], [3.0, 4.0])
+
+    def test_tail_limit_zero_returns_nothing(self):
+        self.logger.log(VALID_RESULT)
+        self.assertEqual(self.logger.tail(limit=0), ([], 0))
+
+    def test_nan_in_extra_field_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.logger.log(dict(VALID_RESULT, extra=float('nan')))
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_huge_int_elapsed_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.logger.log(dict(VALID_RESULT, elapsed_time=10 ** 400))
+        self.assertFalse(os.path.exists(self.path))
+
 
 if __name__ == '__main__':
     unittest.main()

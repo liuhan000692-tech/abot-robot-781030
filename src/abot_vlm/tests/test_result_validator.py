@@ -67,11 +67,40 @@ class TestValidateResult(unittest.TestCase):
         self.assertEqual(validate_result(make_result(error=None)), [])
         self.assertEqual(validate_result(make_result(error='超时')), [])
 
-    def test_schema_version_required(self):
-        for value in (None, '', 2.0):
+    def test_schema_version_must_match_exactly(self):
+        """版本号严格等于 SCHEMA_VERSION，旧版本/随意字符串/错误类型都拒绝。"""
+        expected = 'schema_version 必须为 2.0'
+        for value in (None, '', '1.0', 'abc', '2', 2.0, 2, ['2.0']):
             with self.subTest(value=value):
-                self.assertIn('schema_version 缺失或无效',
-                              validate_result(make_result(schema_version=value)))
+                self.assertIn(expected, validate_result(make_result(schema_version=value)))
+        self.assertEqual(validate_result(make_result(schema_version='2.0')), [])
+
+    def test_failed_status_requires_error_reason(self):
+        base = make_result(status='failed', question_text='', scene_description='')
+        for value in (None, '', '   '):
+            with self.subTest(value=value):
+                self.assertIn('error 不能为空（status=failed 时必须说明失败原因）',
+                              validate_result(dict(base, error=value)))
+        self.assertEqual(validate_result(dict(base, error='相机未就绪')), [])
+
+    def test_unknown_status_allows_empty_content(self):
+        data = make_result(status='unknown', question_text=None,
+                           scene_description=None, error=None)
+        self.assertEqual(validate_result(data), [])
+
+    def test_text_fields_type_checked_in_any_status(self):
+        for status in ('success', 'failed', 'unknown'):
+            overrides = {'status': status, 'error': 'x' if status == 'failed' else None}
+            with self.subTest(status=status):
+                errors = validate_result(make_result(question_text=123, **overrides))
+                self.assertIn('question_text 必须是字符串', errors)
+                errors = validate_result(make_result(scene_description=['a'], **overrides))
+                self.assertIn('scene_description 必须是字符串', errors)
+
+    def test_huge_integer_elapsed_does_not_raise(self):
+        """10**400 转 float 会抛 OverflowError，校验必须自己兜住而不是崩溃。"""
+        errors = validate_result(make_result(elapsed_time=10 ** 400))
+        self.assertIn('耗时字段无效', errors)
 
     def test_multiple_errors_collected_at_once(self):
         errors = validate_result(make_result(status='success', question_text='',
