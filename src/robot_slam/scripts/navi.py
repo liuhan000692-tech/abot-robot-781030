@@ -431,6 +431,10 @@ class navigation_demo():
         self.corridor_arrive_xy = float(rospy.get_param('~corridor_arrive_xy', 0.06))
         self.corridor_arrive_yaw = float(rospy.get_param('~corridor_arrive_yaw', 0.12))
         self.nav_timeout = float(rospy.get_param('~nav_timeout_sec', 60.0))
+        # 射击完成后、开始导航前的离靶动作：直退距离、原地旋转角（负数为顺时针）、后退速度
+        self.transition_back_dist = float(rospy.get_param('~transition_back_dist', 0.50))
+        self.transition_turn_deg = float(rospy.get_param('~transition_turn_deg', -90.0))
+        self.transition_back_speed = float(rospy.get_param('~transition_back_speed', 0.15))
         # 到点复核的时效门槛：TF 戳过期 / 里程计速度数据过期，都不许判到达
         self.nav_tf_max_age = float(rospy.get_param('~nav_tf_max_age', 0.30))
         self.nav_odom_max_age = float(rospy.get_param('~nav_odom_max_age', 0.20))
@@ -1536,6 +1540,9 @@ class navigation_demo():
                 aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
                 rospy.sleep(0.15)
                 self._fire('上膛', FIRE_CMD_RELOAD)
+            # 第一次射击任务完成：先后退 50 cm、再右转 90 度（车头转为朝 -Y），然后才开始导航
+            if not self._transition_back_off('第一靶后'):
+                return
             # 过渡点转场（还原 goalList 的贴墙折线）：先直退到贴墙通道，
             # 再沿墙平移到下一靶同高度，最后直进下一靶，车体全程平行于挡板。
             # 过渡点 x 取 goals[4][0]，不再用 corridor_12_x 中心线 + 横移。
@@ -1586,6 +1593,9 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
+            # 第二次射击任务完成：同样先后退 50 cm、再右转 90 度，然后才开始导航
+            if not self._transition_back_off('第二靶后'):
+                return
             # 同第一靶：直退 → 沿墙平移 → 直进第三靶；失败即停车终止
             wall_x23 = goals[5][0]
             if not self._goto_checked([wall_x23, goals[1][1], goals[1][2]],
@@ -2313,6 +2323,29 @@ class navigation_demo():
         except Exception as exc:
             rospy.logerr('[sideways] %r', exc)
             return self._nav_fail_stop(tag, goal, 'sideways exception')
+
+    def _transition_back_off(self, tag):
+        """射击完成后、开始导航前的离靶动作：先直线后退，再原地旋转到指定角度。
+
+        后退用 /odom 实际位移闭环，旋转用 /odom 航向闭环，两步都必须确认到位；
+        任一步失败立即停车并置 _nav_abort，不再继续后续转场。
+        """
+        back_m = abs(float(self.transition_back_dist))
+        turn_deg = float(self.transition_turn_deg)
+        if back_m > 1e-3:
+            rospy.loginfo('[转场] %s：先直线后退 %.2f m（速度 %.2f m/s）' % (
+                tag, back_m, self.transition_back_speed))
+            moved = self.move_by_odom(-abs(self.transition_back_speed), 0.0, back_m,
+                                      tol_m=0.01, log_tag='%s后退' % tag)
+            if moved < back_m - END_MOVE_TOL_M:
+                return self._nav_fail_stop(
+                    tag, None, '后退未到位（实际 %.3f m / 目标 %.3f m）' % (moved, back_m))
+        if abs(turn_deg) > 1e-6:
+            rospy.loginfo('[转场] %s：再%s旋转 %.0f 度' % (
+                tag, '右' if turn_deg < 0 else '左', abs(turn_deg)))
+            if not self.rotate_exact(turn_deg):
+                return self._nav_fail_stop(tag, None, '旋转未到位')
+        return True
 
     def _goto_channel(self, x, y, yaw, tag):
         """通道航点：独立超时 + 到点精度复核，仅通道段使用"""
