@@ -37,8 +37,9 @@ DWAPlannerROS:
   path_distance_bias: 32.0
   # 降低「直奔目标」权重（原 20.0）
   goal_distance_bias: 12.0
-  # 提高靠近挡板的惩罚（原 0.1），避免贴边擦过去
-  occdist_scale: 0.5
+  # 障碍物代价权重：0.5 会让 DWA 在窄通道里过度回避、反复横调；降到 0.15，
+  # 障碍物仍参与打分（不关闭避障），但不再压过路径跟踪项 path_distance_bias=32.0
+  occdist_scale: 0.15
   forward_point_distance: 0.325 
   stop_time_buffer: 0.2  
   scaling_speed: 0.25   
