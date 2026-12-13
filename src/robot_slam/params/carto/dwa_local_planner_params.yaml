@@ -18,9 +18,11 @@ DWAPlannerROS:
   acc_lim_theta: 3.0
   acc_lim_y: 2.5 
 
-  # 6 cm：防止没退到贴墙通道就提前判到达、直接斜切挡板端头
-  xy_goal_tolerance: 0.06
-  yaw_goal_tolerance: 0.15
+  # 4 cm：窄通道转场要求更严的到位精度，防止没进通道就提前判到达、斜切挡板端头。
+  # DWA 的 tolerance 在 initialize 时读一次、没有 dynamic_reconfigure，运行时改参数不生效，
+  # 所以只能全局收紧；navi.py 通道段再用 /amcl_pose 复核（~corridor_arrive_xy），双重确认。
+  xy_goal_tolerance: 0.04
+  yaw_goal_tolerance: 0.10
   latch_xy_goal_tolerance: false
 
 # Forward Simulation Parameters

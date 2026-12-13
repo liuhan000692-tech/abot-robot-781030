@@ -14,12 +14,24 @@
   <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
       <!-- 点位顺序：1/2/3 号射击点、收尾点、1→2 过渡点、2→3 过渡点、备用过渡点
            射击点 x 后移 10 cm（1.2915→1.1915）。
-           过渡点 x = 贴墙通道线 wall_lane_x：按 X_wall(-0.17) + 0.24（半长 0.18 + 6 cm 余量）
-           取 0.08；navi.py 的转场用它做「直退 → 沿墙平移 → 直进下一靶」的折线。
-           现场要更贴墙或更离墙，只改这里三个数即可。 -->
-      <param name="goalListX" value=" 1.1915, 1.1915, 1.1915, 0.318, 0.08,0.08,0.08"/>
+           索引 4/5 的 0.025 贴墙线已废弃：按当前地图离线几何计算，车体轮廓与围挡
+           发生重叠（余量 -2.5 / -8.5 cm）。转场改用下方 corridor_12_x / corridor_23_x
+           两条通道中心线，goalList 这两项只保留接口兼容，实际转场不再读取。 -->
+      <param name="goalListX" value=" 1.0915, 1.0915, 1.0915, 0.318, 0.025,0.025,0.025"/>
       <param name="goalListY" value="   -0.43529, -1.6544, -2.9508, -3.005, -1.0,-2.10,-1.0"/>
       <param name="goalListYaw" value=" 0.0,  0.0,  0.0,  0.0,   0.0,  0.0,0.0"/>
+
+      <!-- 双通道中心线（窄通道整改）：入口 → 沿中心线出口 → 下一靶，禁止单点斜切挡板端头。
+           现场只改下面两个 x；改完必须重启本 launch（navi.py 在节点启动时读一次）。
+           0.19 / 0.24 来自当前参考地图的离线计算（0° 车身航向），换图或改围挡后需重算。 -->
+      <param name="corridor_12_x" value="0.19"/>
+      <param name="corridor_23_x" value="0.24"/>
+      <!-- 通道单航点等待上限：超时即取消目标、停车并终止后续转场（不再发送下一航点） -->
+      <param name="corridor_timeout_sec" value="15.0"/>
+      <!-- 通道航点到点复核：move_base 报成功后，再用 /amcl_pose 复核实际误差；
+           超差重发该点，重发用尽仍超差按失败处理（取消目标 + 停车 + 终止后续） -->
+      <param name="corridor_arrive_xy" value="0.06"/>
+      <param name="corridor_arrive_yaw" value="0.12"/>
 
       <!-- 初始位姿：必须与机器人实际摆放位置一致，否则 move_base 找不到可通行路径 -->
       <param name="use_initial_pose" value="true"/>

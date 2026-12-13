@@ -414,6 +414,17 @@ class navigation_demo():
         self._finish_timer = None
         # 转场/开炮序列执行中为 True：单靶超时兜底据此判断「正在换靶，不该计时」
         self._transitioning = False
+        # 窄通道转场：两条通道各自独立中心线 x，通道段单航点超时与到点精度复核阈值
+        self.corridor_12_x = float(rospy.get_param('~corridor_12_x', 0.19))
+        self.corridor_23_x = float(rospy.get_param('~corridor_23_x', 0.24))
+        self.corridor_timeout = float(rospy.get_param('~corridor_timeout_sec', 15.0))
+        self.corridor_arrive_xy = float(rospy.get_param('~corridor_arrive_xy', 0.06))
+        self.corridor_arrive_yaw = float(rospy.get_param('~corridor_arrive_yaw', 0.12))
+        self.nav_timeout = float(rospy.get_param('~nav_timeout_sec', 60.0))
+        # 一次转场失败即置位：之后任何航点都不再发送（停车保护，避免错误位置继续跑流程）
+        self._nav_abort = False
+        self.amcl_xy = None
+        self.amcl_yaw = None
         self._target_watchdog = None
         self._fine_tune_stall = 0
         self._fine_tune_last_err = None
@@ -1406,12 +1417,17 @@ class navigation_demo():
                 aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
                 rospy.sleep(0.15)
                 self._fire('上膛', FIRE_CMD_RELOAD)
-            # 两段直角贴墙转场：先沿 -x 直退到贴墙通道，再沿墙平移到下一靶同高度，
-            # 最后直进下一靶；单点过渡会斜切挡板端头，改成折线后车体全程平行于挡板
-            wall_x12 = goals[4][0]
-            self._goto_checked([wall_x12, goals[0][1], goals[0][2]], '贴墙通道（1→2 第一段）')
-            self._goto_checked([wall_x12, goals[1][1], goals[1][2]], '沿墙平移（1→2 第二段）')
-            self._goto_checked(goals[1], '第二靶点 goals[1]')
+            # 双通道中心线转场（窄通道整改）：入口 → 沿通道中心线出口 → 下一靶。
+            # 不再用 goalList 里 0.025 的贴墙线（车体轮廓会与地图围挡重叠）。
+            # 任一段失败即停车终止，绝不继续发下一个航点。
+            if not self._goto_channel(self.corridor_12_x, goals[0][1], goals[0][2],
+                                      '第一通道入口（1→2）'):
+                return
+            if not self._goto_channel(self.corridor_12_x, goals[1][1], goals[1][2],
+                                      '第一通道出口（1→2）'):
+                return
+            if not self._goto_checked(goals[1], '第二靶点 goals[1]'):
+                return
             rospy.sleep(1)
             case = 1
             start_case1 = rospy.get_time()
@@ -1444,11 +1460,15 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-            # 同第一靶：直退 → 沿墙平移 → 直进第三靶
-            wall_x23 = goals[5][0]
-            self._goto_checked([wall_x23, goals[1][1], goals[1][2]], '贴墙通道（2→3 第一段）')
-            self._goto_checked([wall_x23, goals[2][1], goals[2][2]], '沿墙平移（2→3 第二段）')
-            self._goto_checked(goals[2], '第三靶点 goals[2]')
+            # 同第一靶：入口 → 沿第二通道中心线出口 → 第三靶；失败即停车终止
+            if not self._goto_channel(self.corridor_23_x, goals[1][1], goals[1][2],
+                                      '第二通道入口（2→3）'):
+                return
+            if not self._goto_channel(self.corridor_23_x, goals[2][1], goals[2][2],
+                                      '第二通道出口（2→3）'):
+                return
+            if not self._goto_checked(goals[2], '第三靶点 goals[2]'):
+                return
             rospy.sleep(AR1_POST_NAV_DELAY_SEC)
         except Exception as exc:
             rospy.logerr('[第二靶] 开炮/转场异常：%s' % exc)
@@ -1458,9 +1478,14 @@ class navigation_demo():
             self._fine_tune_stall = 0
             self._fine_tune_last_err = None
             self.reset_t2_track()
-            self.aim_enabled = True
-            # 第三靶的计时从「转场到位、开始瞄准」算起，不能把这段导航算进去
-            start_case2 = rospy.get_time()
+            if self._nav_abort:
+                # 转场失败已停车：不得重新打开瞄准、也不重置靶3计时，
+                # 否则车停在通道半路，下一帧 AR 数据就会继续瞄准/开炮
+                self.aim_enabled = False
+            else:
+                self.aim_enabled = True
+                # 第三靶的计时从「转场到位、开始瞄准」算起，不能把这段导航算进去
+                start_case2 = rospy.get_time()
             self._transitioning = False
         return
 
@@ -1483,7 +1508,10 @@ class navigation_demo():
                 self._fire('开炮', FIRE_CMD_SHOOT)
                 rospy.sleep(AR2_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
-            self.goto(goals[3])
+            if not self.goto(goals[3]):
+                # 终点导航失败就停车结束，不再执行终点位移，避免在错误位置继续跑
+                self._nav_fail_stop('终点 goals[3]', goals[3])
+                return
             self.end()
             if AUTO_FLOW:
                 # 结束播报同样走参数与统一的等待上限（不超过 20 s 判停红线）
@@ -1511,7 +1539,8 @@ class navigation_demo():
     def _target_watchdog_cb(self, event=None):
         global case
         # 转场/开炮序列执行中、或瞄准被显式关闭时，计时没有意义
-        if self._transitioning or not self.aim_enabled:
+        # 导航失败已停车终止时同样直接返回：兜底不能再触发一次转场
+        if self._nav_abort or self._transitioning or not self.aim_enabled:
             return
         if self._shoot_timer is not None or self._finish_timer is not None:
             return
@@ -1763,10 +1792,17 @@ class navigation_demo():
             return
 
     def _amcl_cb(self, msg):
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
         if not self.amcl_ready:
-            p = msg.pose.pose.position
             rospy.loginfo('AMCL 定位：x=%.2f y=%.2f' % (p.x, p.y))
         self.amcl_ready = True
+        # 缓存 map 位姿：通道航点到达后用它与目标点比对，复核 move_base 是否真的到位
+        self.amcl_xy = (p.x, p.y)
+        try:
+            self.amcl_yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
+        except Exception:
+            self.amcl_yaw = None
         return
 
     def _tts_done_cb(self, msg):
@@ -1881,20 +1917,99 @@ class navigation_demo():
         rospy.loginfo('[底盘] 旋转完成，已停车')
         return True
 
-    def _goto_checked(self, p, tag):
-        """转场导航：失败立即停车并记录，避免在错误位置继续后续瞄准/开炮。
+    @staticmethod
+    def _status_name(state):
+        """move_base 目标状态码转名字，失败日志里直接看出卡在哪一步"""
+        names = {
+            GoalStatus.PENDING: 'PENDING',
+            GoalStatus.ACTIVE: 'ACTIVE',
+            GoalStatus.PREEMPTED: 'PREEMPTED',
+            GoalStatus.SUCCEEDED: 'SUCCEEDED',
+            GoalStatus.ABORTED: 'ABORTED',
+            GoalStatus.REJECTED: 'REJECTED',
+            GoalStatus.PREEMPTING: 'PREEMPTING',
+            GoalStatus.RECALLING: 'RECALLING',
+            GoalStatus.RECALLED: 'RECALLED',
+            GoalStatus.LOST: 'LOST',
+        }
+        return names.get(state, 'UNKNOWN')
 
-        流程仍会往下走（单靶超时兜底接管后续），但日志能定位是哪个点过不去。
+    def _arrive_error(self, p):
+        """用缓存的 /amcl_pose 复核实际到位误差：返回 (距离 m, 航向误差 rad)；无定位返回 None"""
+        if self.amcl_xy is None or self.amcl_yaw is None:
+            return None
+        dist = math.hypot(self.amcl_xy[0] - p[0], self.amcl_xy[1] - p[1])
+        dyaw = abs(self._normalize_angle(p[2] / 180.0 * pi - self.amcl_yaw))
+        return dist, dyaw
+
+    def _arrive_desc(self, p):
+        """到位误差描述串，直接拼进成功日志"""
+        err = self._arrive_error(p)
+        if err is None:
+            return '，AMCL 位姿未就绪，未复核到位误差'
+        return '，AMCL 实测误差 距离 %.3f m / 航向 %.3f rad' % (err[0], err[1])
+
+    def _nav_fail_stop(self, tag, p=None, reason=None):
+        """导航失败保护：取消目标 → 停车 → 置中止标志。
+
+        置标志后 _goto_checked 一律不再发目标，定时器与 finally 也不能推进流程，
+        避免「入口失败还去出口」「转场失败停在半路又继续瞄准开炮」。
         """
-        if self.goto(p):
-            return True
+        global case
+        self._nav_abort = True
+        self.cancel()
         self._stop_base()
-        rospy.logerr('[转场] %s 未到达（%s），已停车：检查该点与静态地图围挡的间隙、'
-                     'AMCL 定位偏差与代价地图残留' % (tag, p))
+        rospy.sleep(0.2)
+        rospy.logerr('[转场] %s 失败（%s%s）：已取消导航目标并停车，终止后续转场，不再发送下一航点' % (
+            tag, p if p is not None else '-', ('，' + reason) if reason else ''))
+        self.aim_enabled = False
+        case = 3
         return False
 
-    def goto(self, p):
-        rospy.loginfo('[导航系统] 正在前往 %s 点' % p)
+    def _goto_checked(self, p, tag, timeout=None, strict=False):
+        """转场导航：任一段失败立即取消目标、停车并终止后续航点，绝不继续发下一个目标。
+
+        strict=True 用于通道航点：move_base 报成功后，再用 /amcl_pose 复核实际误差，
+        超差就重发该点；重发用尽仍超差按失败处理——防止「move_base 说到了、车身还差
+        一截」就拐弯，斜切挡板端头。
+        """
+        if self._nav_abort:
+            rospy.logwarn('[转场] 导航流程已中止，跳过 %s（%s）' % (tag, p))
+            return False
+        # 只有「move_base 报成功但精度复核不过」才会重发，且只重发一次；
+        # goto 超时/失败立即停车终止，不在原地反复重试（避免静止超时被判停）
+        max_attempts = 2 if strict else 1
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                rospy.logwarn('[转场] %s 第 %d 次重发目标 %s' % (tag, attempt - 1, p))
+            if not self.goto(p, timeout=timeout):
+                return self._nav_fail_stop(tag, p)
+            if not strict:
+                return True
+            err = self._arrive_error(p)
+            if err is None:
+                rospy.logwarn('[转场] %s 到位复核：/amcl_pose 不可用，按 move_base 结果继续' % tag)
+                return True
+            if err[0] <= self.corridor_arrive_xy and err[1] <= self.corridor_arrive_yaw:
+                rospy.loginfo('[转场] %s 到位确认：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f）' % (
+                    tag, err[0], err[1], self.corridor_arrive_xy, self.corridor_arrive_yaw))
+                return True
+            rospy.logwarn('[转场] %s 到位复核未通过：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f）' % (
+                tag, err[0], err[1], self.corridor_arrive_xy, self.corridor_arrive_yaw))
+        return self._nav_fail_stop(tag, p, '到点精度复核未通过')
+
+    def _goto_channel(self, x, y, yaw, tag):
+        """通道航点：独立超时 + 到点精度复核，仅通道段使用"""
+        return self._goto_checked([x, y, yaw], tag, timeout=self.corridor_timeout, strict=True)
+
+    def goto(self, p, timeout=None):
+        """发送单个导航目标并等待结果，返回是否 SUCCEEDED。
+
+        超时/失败都会取消目标，并打印 state 与 goal_status_text，便于定位卡在哪一步。
+        """
+        timeout = self.nav_timeout if timeout is None else float(timeout)
+        t0 = rospy.get_time()
+        rospy.loginfo('[导航系统] 正在前往 %s 点（超时上限 %.1f s）' % (p, timeout))
         goal = MoveBaseGoal()
         goal.target_pose.header.frame_id = 'map'
         goal.target_pose.header.stamp = rospy.Time.now()
@@ -1906,17 +2021,25 @@ class navigation_demo():
         goal.target_pose.pose.orientation.z = q[2]
         goal.target_pose.pose.orientation.w = q[3]
         self.move_base.send_goal(goal, self._done_cb, self._active_cb, self._feedback_cb)
-        result = self.move_base.wait_for_result(rospy.Duration(60))
-        if not result:
-            self.move_base.cancel_goal()
-            rospy.loginfo('[导航系统] 导航已超时')
-            return False
+        result = self.move_base.wait_for_result(rospy.Duration(timeout))
+        cost = rospy.get_time() - t0
         state = self.move_base.get_state()
+        reason = self.move_base.get_goal_status_text()
+        if not result:
+            # 先取消再确认：cancel_goal 不阻塞，等最多 2 s 让 action 状态落到 PREEMPTED/ABORTED
+            self.move_base.cancel_goal()
+            self.move_base.wait_for_result(rospy.Duration(2.0))
+            state = self.move_base.get_state()
+            rospy.logwarn('[导航系统] 导航超时：目标 %s 等待 %.1f s 未结束，已取消目标'
+                          '（取消后 state=%s，reason=%s）' % (
+                              p, timeout, self._status_name(state), reason))
+            return False
         if state == GoalStatus.SUCCEEDED:
-            rospy.loginfo('成功到达目标点 %s ' % p)
+            rospy.loginfo('成功到达目标点 %s（耗时 %.2f s%s）' % (p, cost, self._arrive_desc(p)))
             return True
-        rospy.logwarn('[导航系统] 未能到达目标点 %s（状态 %d）：检查初始位姿 / 代价地图 / 障碍物' % (
-         p, state))
+        rospy.logwarn('[导航系统] 未能到达目标点 %s：state=%s（%d），reason=%s，耗时 %.2f s；'
+                      '检查初始位姿 / 代价地图 / 障碍物' % (
+                          p, self._status_name(state), state, reason, cost))
         return False
 
     def cancel(self):
