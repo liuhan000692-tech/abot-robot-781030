@@ -2,10 +2,15 @@
   <param name="use_sim_time" value="false" />
 
   <arg name="map_name" default="my_lab.yaml" />
+  <!-- DWA 里程计速度来源：默认 /odom_nav（odom_ekf.py 补 twist 后发布）；
+       现场若底盘直接发带 twist 的 /odom，用 dwa_odom_topic:=odom 切回 -->
+  <arg name="dwa_odom_topic" default="odom_nav"/>
 
   <node name="map_server" pkg="map_server" type="map_server" args="$(find robot_slam)/maps/$(arg map_name)"/>
 
-  <include file="$(find robot_slam)/launch/include/move_base.launch.xml" />
+  <include file="$(find robot_slam)/launch/include/move_base.launch.xml">
+    <arg name="dwa_odom_topic" value="$(arg dwa_odom_topic)"/>
+  </include>
 
   <include file="$(find robot_slam)/launch/include/amcl.launch.xml" />
   

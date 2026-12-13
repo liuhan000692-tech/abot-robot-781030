@@ -43,6 +43,11 @@ from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import Path, Odometry
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from tf_conversions import transformations
+try:
+    import tf2_ros
+except ImportError:
+    # 老环境没有 tf2_ros 时不至于整个节点起不来：到点复核会退化成保守失败
+    tf2_ros = None
 from math import pi
 from std_msgs.msg import String
 from std_msgs.msg import String, Int32
@@ -425,6 +430,22 @@ class navigation_demo():
         self._nav_abort = False
         self.amcl_xy = None
         self.amcl_yaw = None
+        self.amcl_rx_t = None          # 上一次收到 /amcl_pose 的墙钟时间
+        self.odom_twist = (0.0, 0.0, 0.0)  # /odom 实际速度，供导航诊断日志
+        self.odom_twist_t = None
+        # 到点复核走 map->base_link 的实时 TF，而不是缓存的 /amcl_pose：
+        # AMCL 有 update_min_d(0.25 m)/update_min_a(0.2 rad) 节流，接近目标的小幅
+        # 微调期间 /amcl_pose 可能停在几秒前，拿它复核会读到过期位姿。
+        self.tf_buffer = None
+        self.tf_listener = None
+        if tf2_ros is not None:
+            try:
+                self.tf_buffer = tf2_ros.Buffer()
+                self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+            except Exception as exc:
+                rospy.logwarn('[导航复核] tf2_ros 初始化失败（%s）：到点复核将直接判失败' % exc)
+        else:
+            rospy.logwarn('[导航复核] 未安装 tf2_ros：到点复核将直接判失败，请检查 ROS 环境')
         self._target_watchdog = None
         self._fine_tune_stall = 0
         self._fine_tune_last_err = None
@@ -512,6 +533,10 @@ class navigation_demo():
             if self.odom_msg_stamp is None or stamp > self.odom_msg_stamp + 1e-06:
                 self.odom_stamp_advances += 1
             self.odom_msg_stamp = stamp
+            # 实际速度：诊断日志与「停稳再复核」都靠它；旧版 /odom 该字段恒为 0
+            self.odom_twist = (msg.twist.twist.linear.x, msg.twist.twist.linear.y,
+                               msg.twist.twist.angular.z)
+            self.odom_twist_t = rospy.get_time()
         return
 
     def _cmd_vel_cb(self, msg):
@@ -1797,8 +1822,9 @@ class navigation_demo():
         if not self.amcl_ready:
             rospy.loginfo('AMCL 定位：x=%.2f y=%.2f' % (p.x, p.y))
         self.amcl_ready = True
-        # 缓存 map 位姿：通道航点到达后用它与目标点比对，复核 move_base 是否真的到位
+        # 缓存 map 位姿与收包时刻：到点复核优先用 TF，这里的缓存只用于日志与健康检查
         self.amcl_xy = (p.x, p.y)
+        self.amcl_rx_t = rospy.get_time()
         try:
             self.amcl_yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
         except Exception:
@@ -1934,20 +1960,101 @@ class navigation_demo():
         }
         return names.get(state, 'UNKNOWN')
 
-    def _arrive_error(self, p):
-        """用缓存的 /amcl_pose 复核实际到位误差：返回 (距离 m, 航向误差 rad)；无定位返回 None"""
-        if self.amcl_xy is None or self.amcl_yaw is None:
+    def _map_pose(self, timeout=0.2):
+        """实时查 map -> base_link 位姿：返回 (x, y, yaw, stamp_age) 或 None。
+
+        不用 /amcl_pose 缓存：AMCL 有 update_min_d/update_min_a 节流，接近目标的小幅
+        微调期间可能几秒不更新，缓存的位姿已经过期；TF 里的 odom->base_link 一直在动。
+        """
+        if self.tf_buffer is None:
             return None
-        dist = math.hypot(self.amcl_xy[0] - p[0], self.amcl_xy[1] - p[1])
-        dyaw = abs(self._normalize_angle(p[2] / 180.0 * pi - self.amcl_yaw))
-        return dist, dyaw
+        for base in ('base_link', 'base_footprint'):
+            try:
+                tr = self.tf_buffer.lookup_transform('map', base, rospy.Time(0),
+                                                     rospy.Duration(timeout))
+            except Exception:
+                continue
+            t = tr.transform.translation
+            q = tr.transform.rotation
+            try:
+                yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
+            except Exception:
+                yaw = 0.0
+            age = (rospy.Time.now() - tr.header.stamp).to_sec()
+            return (t.x, t.y, yaw, age)
+        return None
+
+    def _arrive_error(self, p):
+        """复核到位误差：返回 (距离 m, 航向误差 rad, 位姿年龄 s)；定位不可用返回 None"""
+        pose = self._map_pose()
+        if pose is None:
+            return None
+        x, y, yaw, age = pose
+        dist = math.hypot(x - p[0], y - p[1])
+        dyaw = abs(self._normalize_angle(p[2] / 180.0 * pi - yaw))
+        return dist, dyaw, age
 
     def _arrive_desc(self, p):
         """到位误差描述串，直接拼进成功日志"""
         err = self._arrive_error(p)
         if err is None:
-            return '，AMCL 位姿未就绪，未复核到位误差'
-        return '，AMCL 实测误差 距离 %.3f m / 航向 %.3f rad' % (err[0], err[1])
+            return '，map->base_link 位姿不可用，未复核到位误差'
+        return '，实测误差 距离 %.3f m / 航向 %.3f rad（位姿 %.2f s 前）' % (err[0], err[1], err[2])
+
+    def _wait_settled(self, max_wait=1.2, v_tol=0.02, w_tol=0.05):
+        """等车真正停稳再复核：move_base 报成功后底盘还有减速残余。
+
+        只看 /odom 的实际速度；/odom 一直没数据时按时间兜底等 0.4 s，
+        但明确返回 False，让调用方知道「停稳未确认」，不要假称已稳。
+        """
+        t_end = rospy.get_time() + max_wait
+        while rospy.get_time() < t_end and not rospy.is_shutdown():
+            tx, ty, tw = self.odom_twist
+            if self.odom_twist_t is None:
+                rospy.sleep(0.4)
+                return False
+            if abs(tx) <= v_tol and abs(ty) <= v_tol and abs(tw) <= w_tol:
+                return True
+            rospy.sleep(0.05)
+        return False
+
+    def _nav_diag(self, p, deadline):
+        """导航实时诊断（约 2 Hz）：目标/当前位置/误差/指令速度/实际速度/定位年龄/剩余时间"""
+        pose = self._map_pose(timeout=0.05)
+        # AMCL 消息年龄单独给出：它和 TF 年龄差得多，说明 AMCL 因 update_min_d/
+        # update_min_a 节流没更新，此时只能信 TF，不能拿 /amcl_pose 复核
+        amcl_age = -1.0 if self.amcl_rx_t is None else max(0.0, rospy.get_time() - self.amcl_rx_t)
+        amcl_txt = 'AMCL=-' if amcl_age < 0 else 'AMCL=%.2f s' % amcl_age
+        if pose is None:
+            cur_txt = '当前 定位不可用'
+            err_txt = '误差 -'
+            age_txt = '定位年龄 无 TF'
+        else:
+            x, y, yaw, age = pose
+            dist = math.hypot(x - p[0], y - p[1])
+            dyaw = abs(self._normalize_angle(p[2] / 180.0 * pi - yaw))
+            cur_txt = '当前 x=%.3f y=%.3f yaw=%.2f' % (x, y, yaw)
+            err_txt = '位置误差=%.3f m 航向误差=%.3f rad' % (dist, dyaw)
+            age_txt = '定位年龄 TF=%.2f s' % age
+        with self._snap_lock:
+            last_cmd = self.cmd_vel_rx[-1] if self.cmd_vel_rx else None
+            twist = self.odom_twist
+            twist_t = self.odom_twist_t
+        now = rospy.get_time()
+        if last_cmd is None:
+            cmd_txt = '指令速度 无 /cmd_vel'
+        else:
+            cmd_txt = '指令速度 vx=%.2f vy=%.2f wz=%.2f（%.2f s 前）' % (
+                last_cmd[1], last_cmd[2], last_cmd[3], max(0.0, now - last_cmd[0]))
+        if twist_t is None:
+            act_txt = '实际速度 无 /odom'
+        else:
+            act_txt = '实际速度 vx=%.2f vy=%.2f wz=%.2f（%.2f s 前）' % (
+                twist[0], twist[1], twist[2], max(0.0, now - twist_t))
+        rospy.loginfo('[NAV] 目标 x=%.3f y=%.3f | %s | %s | %s | %s | %s %s | 剩余 %.1f s' % (
+            p[0], p[1], cur_txt, err_txt, cmd_txt, act_txt, age_txt, amcl_txt,
+            max(0.0, deadline - now)))
+        return
 
     def _nav_fail_stop(self, tag, p=None, reason=None):
         """导航失败保护：取消目标 → 停车 → 置中止标志。
@@ -1969,33 +2076,46 @@ class navigation_demo():
     def _goto_checked(self, p, tag, timeout=None, strict=False):
         """转场导航：任一段失败立即取消目标、停车并终止后续航点，绝不继续发下一个目标。
 
-        strict=True 用于通道航点：move_base 报成功后，再用 /amcl_pose 复核实际误差，
-        超差就重发该点；重发用尽仍超差按失败处理——防止「move_base 说到了、车身还差
-        一截」就拐弯，斜切挡板端头。
+        strict=True 用于通道航点：move_base 报成功后等车停稳，再用 map->base_link 的实时
+        TF 复核实际误差，超差就在同一时间预算内重发一次；重发用尽仍超差、或定位数据不可
+        用，一律按失败处理（停车 + 终止后续），不允许「没定位也当到了」。
+        整段航点共用 timeout 预算，重试不会把 15 s 拖成 30 s。
         """
         if self._nav_abort:
             rospy.logwarn('[转场] 导航流程已中止，跳过 %s（%s）' % (tag, p))
             return False
+        budget = self.nav_timeout if timeout is None else float(timeout)
+        deadline = rospy.get_time() + budget
         # 只有「move_base 报成功但精度复核不过」才会重发，且只重发一次；
         # goto 超时/失败立即停车终止，不在原地反复重试（避免静止超时被判停）
         max_attempts = 2 if strict else 1
         for attempt in range(1, max_attempts + 1):
+            remain = deadline - rospy.get_time()
+            if remain <= 0.5:
+                return self._nav_fail_stop(tag, p, '航点时间预算 %.1f s 已耗尽' % budget)
             if attempt > 1:
-                rospy.logwarn('[转场] %s 第 %d 次重发目标 %s' % (tag, attempt - 1, p))
-            if not self.goto(p, timeout=timeout):
+                rospy.logwarn('[转场] %s 第 %d 次重发目标 %s（剩余预算 %.1f s）' % (
+                    tag, attempt - 1, p, remain))
+            if not self.goto(p, timeout=remain):
                 return self._nav_fail_stop(tag, p)
             if not strict:
                 return True
+            settled = self._wait_settled()
             err = self._arrive_error(p)
             if err is None:
-                rospy.logwarn('[转场] %s 到位复核：/amcl_pose 不可用，按 move_base 结果继续' % tag)
-                return True
+                return self._nav_fail_stop(tag, p, 'map->base_link 定位不可用，无法复核到点')
             if err[0] <= self.corridor_arrive_xy and err[1] <= self.corridor_arrive_yaw:
-                rospy.loginfo('[转场] %s 到位确认：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f）' % (
-                    tag, err[0], err[1], self.corridor_arrive_xy, self.corridor_arrive_yaw))
+                rospy.loginfo('[转场] %s 到位确认：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f，'
+                              '位姿 %.2f s 前，停稳=%s）' % (
+                                  tag, err[0], err[1], self.corridor_arrive_xy,
+                                  self.corridor_arrive_yaw, err[2],
+                                  '是' if settled else '未确认'))
                 return True
-            rospy.logwarn('[转场] %s 到位复核未通过：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f）' % (
-                tag, err[0], err[1], self.corridor_arrive_xy, self.corridor_arrive_yaw))
+            rospy.logwarn('[转场] %s 到位复核未通过：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f，'
+                          '位姿 %.2f s 前，停稳=%s）' % (
+                              tag, err[0], err[1], self.corridor_arrive_xy,
+                              self.corridor_arrive_yaw, err[2],
+                              '是' if settled else '未确认'))
         return self._nav_fail_stop(tag, p, '到点精度复核未通过')
 
     def _goto_channel(self, x, y, yaw, tag):
@@ -2005,10 +2125,12 @@ class navigation_demo():
     def goto(self, p, timeout=None):
         """发送单个导航目标并等待结果，返回是否 SUCCEEDED。
 
-        超时/失败都会取消目标，并打印 state 与 goal_status_text，便于定位卡在哪一步。
+        等待期间每 0.5 s 打一条 [NAV] 诊断（当前位置/误差/指令速度/实际速度/定位年龄/
+        剩余时间），超时或失败都会取消目标并打印 state 与 goal_status_text。
         """
         timeout = self.nav_timeout if timeout is None else float(timeout)
         t0 = rospy.get_time()
+        deadline = t0 + timeout
         rospy.loginfo('[导航系统] 正在前往 %s 点（超时上限 %.1f s）' % (p, timeout))
         goal = MoveBaseGoal()
         goal.target_pose.header.frame_id = 'map'
@@ -2021,7 +2143,22 @@ class navigation_demo():
         goal.target_pose.pose.orientation.z = q[2]
         goal.target_pose.pose.orientation.w = q[3]
         self.move_base.send_goal(goal, self._done_cb, self._active_cb, self._feedback_cb)
-        result = self.move_base.wait_for_result(rospy.Duration(timeout))
+        # 分片等待而不是一次等满 timeout：每 0.5 s 出一次诊断，卡住时日志里能看到
+        # 「车在哪、误差多大、指令速度和实际速度各是多少、定位数据多旧」
+        result = False
+        last_diag = 0.0
+        while not rospy.is_shutdown():
+            remain = deadline - rospy.get_time()
+            if remain <= 0.0:
+                result = False
+                break
+            if self.move_base.wait_for_result(rospy.Duration(min(0.5, remain))):
+                result = True
+                break
+            now = rospy.get_time()
+            if now - last_diag >= 0.5:
+                self._nav_diag(p, deadline)
+                last_diag = now
         cost = rospy.get_time() - t0
         state = self.move_base.get_state()
         reason = self.move_base.get_goal_status_text()

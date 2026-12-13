@@ -8,11 +8,14 @@ DWAPlannerROS:
   min_vel_y: -0.28
 
   max_vel_trans: 0.4 
-  min_vel_trans: 0.2  
+  # 低速微调能力：原来 0.2 m/s 下界意味着最慢也要 20 cm/s，±4 cm 的到位误差根本
+  # 没有可用速度档，接近目标只能反复「冲过头-再回来」；降到 0.05 m/s 才允许慢速收尾
+  min_vel_trans: 0.05
 
 
   max_vel_theta: 1.8 
-  min_vel_theta: 1.2 
+  # 原 1.2 rad/s（≈69°/s）转得太糙，贴墙微调时一转过冲；0.20 rad/s（≈11°/s）才能小步修正
+  min_vel_theta: 0.20
   
   acc_lim_x: 2.5 
   acc_lim_theta: 3.0
@@ -26,9 +29,12 @@ DWAPlannerROS:
   latch_xy_goal_tolerance: false
 
 # Forward Simulation Parameters
-  sim_time: 1.5
-  vx_samples: 20
-  vy_samples: 6
+  # 1.0 s（原 1.5）：窄通道里预测越远越容易被挡板端头「吓住」而改道，
+  # 1 s 只覆盖约 1 步微调距离，配合低速才能在通道内稳住
+  sim_time: 1.0
+  vx_samples: 21
+  # 麦轮横移是过通道的关键动作，6 个采样点太粗（几乎采不到小横移），加到 21
+  vy_samples: 21
   vth_samples: 40
   controller_frequency: 10.0
 

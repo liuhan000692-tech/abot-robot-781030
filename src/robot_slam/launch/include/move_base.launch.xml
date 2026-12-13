@@ -1,5 +1,9 @@
 <launch>
   <arg name="model" default=""/>
+  <!-- DWA 读取的里程计话题：odom_ekf.py 补出 twist 后发在 /odom_nav。
+       若现场不使用 robot_pose_ekf/odom_ekf（底盘直接发布带 twist 的 /odom），
+       用 dwa_odom_topic:=odom 启动即可切换回去。 -->
+  <arg name="dwa_odom_topic" default="odom_nav"/>
 
   <node pkg="move_base" type="move_base" respawn="false" name="move_base" output="screen">
     <rosparam file="$(find robot_slam)/params/carto/costmap_common_params.yaml" command="load" ns="global_costmap" />
@@ -9,6 +13,8 @@
     <rosparam file="$(find robot_slam)/params/carto/dwa_local_planner_params.yaml" command="load" />
     <rosparam file="$(find robot_slam)/params/carto/move_base_params.yaml" command="load" />
     <rosparam file="$(find robot_slam)/params/carto/global_planner_params.yaml" command="load" />
+    <!-- 覆盖 yaml 里的 odom_topic：DWA 的里程计速度反馈来源 -->
+    <param name="DWAPlannerROS/odom_topic" value="$(arg dwa_odom_topic)"/>
     <remap from="/cmd_vel" to="/cmd_vel" />
     <remap from="/odom" to="/odom" />
   </node>
