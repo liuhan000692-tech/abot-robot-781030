@@ -1,4 +1,5 @@
 <launch>
+  <arg name="sideways" default="false"/>
   <!-- 启动流程：前进 -> 旋转 +90° -> 后退 -> 识别 -> 播报靶位 -> 三个点位打靶
        现场可直接用命令行覆盖，无需改文件：
        roslaunch robot_slam multi_goal.launch startup_move_dist:=0.40 startup_back_dist:=0.20 -->
@@ -12,6 +13,7 @@
   <arg name="shoot_require" default="false"/>
 
   <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
+      <param name="sideways" type="bool" value="$(arg sideways)"/>
       <!-- 点位顺序：1/2/3 号射击点、收尾点、1→2 过渡点、2→3 过渡点、备用过渡点
            射击点 x 后移 10 cm（1.2915→1.1915）。
            索引 4/5 的 0.025 贴墙线已废弃：按当前地图离线几何计算，车体轮廓与围挡

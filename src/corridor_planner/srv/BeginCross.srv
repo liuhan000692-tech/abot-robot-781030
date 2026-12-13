@@ -1,0 +1,7 @@
+float64 x
+float64 start_y
+float64 end_y
+float64 seconds
+---
+bool ok
+string message

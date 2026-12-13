@@ -1,4 +1,5 @@
 <launch>
+  <arg name="sideways" default="false"/>
   <arg name="model" default=""/>
   <!-- DWA 读取的里程计话题：odom_ekf.py 补出 twist 后发在 /odom_nav。
        若现场不使用 robot_pose_ekf/odom_ekf（底盘直接发布带 twist 的 /odom），
@@ -15,6 +16,8 @@
     <rosparam file="$(find robot_slam)/params/carto/global_planner_params.yaml" command="load" />
     <!-- 覆盖 yaml 里的 odom_topic：DWA 的里程计速度反馈来源 -->
     <param name="DWAPlannerROS/odom_topic" value="$(arg dwa_odom_topic)"/>
+    <param if="$(arg sideways)" name="base_local_planner" value="corridor_planner/Planner"/>
+    <param if="$(arg sideways)" name="recovery_behavior_enabled" type="bool" value="false"/>
     <remap from="/cmd_vel" to="/cmd_vel" />
     <remap from="/odom" to="/odom" />
   </node>

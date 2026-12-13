@@ -1,4 +1,5 @@
 <launch>
+  <arg name="sideways" default="false"/>
   <param name="use_sim_time" value="false" />
 
   <arg name="map_name" default="my_lab.yaml" />
@@ -9,6 +10,7 @@
   <node name="map_server" pkg="map_server" type="map_server" args="$(find robot_slam)/maps/$(arg map_name)"/>
 
   <include file="$(find robot_slam)/launch/include/move_base.launch.xml">
+    <arg name="sideways" value="$(arg sideways)"/>
     <arg name="dwa_odom_topic" value="$(arg dwa_odom_topic)"/>
   </include>
 

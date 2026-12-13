@@ -1,0 +1,5 @@
+<library path="lib/libcorridor_local">
+  <class name="corridor_planner/Planner" type="corridor::Planner" base_class_type="nav_core::BaseLocalPlanner">
+    <description>DWA for ordinary goals and heading-hold control for explicitly requested crossings.</description>
+  </class>
+</library>

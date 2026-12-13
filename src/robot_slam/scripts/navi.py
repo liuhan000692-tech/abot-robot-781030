@@ -1542,7 +1542,7 @@ class navigation_demo():
             if not self._goto_channel(self.corridor_12_x, goals[0][1], goals[0][2],
                                       '第一通道入口（1→2）'):
                 return
-            if not self._goto_channel(self.corridor_12_x, goals[1][1], goals[1][2],
+            if not self._cross_sideways(self.corridor_12_x, goals[0][1], goals[1][1], goals[1][2],
                                       '第一通道出口（1→2）'):
                 return
             if not self._goto_checked(goals[1], '第二靶点 goals[1]'):
@@ -1583,7 +1583,7 @@ class navigation_demo():
             if not self._goto_channel(self.corridor_23_x, goals[1][1], goals[1][2],
                                       '第二通道入口（2→3）'):
                 return
-            if not self._goto_channel(self.corridor_23_x, goals[2][1], goals[2][2],
+            if not self._cross_sideways(self.corridor_23_x, goals[1][1], goals[2][1], goals[2][2],
                                       '第二通道出口（2→3）'):
                 return
             if not self._goto_checked(goals[2], '第三靶点 goals[2]'):
@@ -2241,6 +2241,51 @@ class navigation_demo():
                               tag, err[0], err[1], self.corridor_arrive_xy,
                               self.corridor_arrive_yaw, err[2]))
         return self._nav_fail_stop(tag, p, '到点精度复核未通过')
+
+    def _cross_sideways(self, x, start_y, end_y, yaw, tag):
+        goal = [x, end_y, yaw]
+        if self._nav_abort:
+            return False
+        try:
+            enabled = rospy.get_param('~sideways', False)
+            planner = rospy.get_param('/move_base/base_local_planner', '')
+            if not enabled and planner == 'dwa_local_planner/DWAPlannerROS':
+                return self._goto_channel(x, end_y, yaw, tag)
+            if not enabled or planner != 'corridor_planner/Planner':
+                return self._nav_fail_stop(tag, goal, 'sideways launch mismatch')
+            if rospy.get_param('/move_base/recovery_behavior_enabled', True):
+                return self._nav_fail_stop(tag, goal, 'disable automatic recovery first')
+            if abs(yaw) > 1e-6:
+                return self._nav_fail_stop(tag, goal, 'expected yaw=0 degrees')
+            from corridor_planner.srv import BeginCross
+            deadline = rospy.get_time() + self.corridor_timeout
+            health, why = self._odom_health()
+            if not health:
+                return self._nav_fail_stop(tag, goal, why)
+            if not self._wait_settled(deadline):
+                return self._nav_fail_stop(tag, goal, 'entry not settled')
+            name = '/move_base/begin_cross'
+            rospy.wait_for_service(name, timeout=1.0)
+            remain = deadline - rospy.get_time()
+            if remain <= 1.0 or self._nav_abort:
+                return self._nav_fail_stop(tag, goal, 'entry timeout or abort')
+            result = rospy.ServiceProxy(name, BeginCross)(x, start_y, end_y, remain)
+            if not result.ok:
+                return self._nav_fail_stop(tag, goal, result.message)
+            remain = deadline - rospy.get_time()
+            if self._nav_abort or remain <= 0.5 or not self.goto(goal, timeout=remain):
+                return self._nav_fail_stop(tag, goal, 'exit navigation failed')
+            if not self._wait_settled(deadline):
+                return self._nav_fail_stop(tag, goal, 'exit not settled')
+            err = self._arrive_error(goal)
+            if (err is None or not (err[0] <= 0.04 and err[1] <= 0.08)
+                    or rospy.get_time() >= deadline or self._nav_abort):
+                return self._nav_fail_stop(tag, goal, 'exit TF or budget check failed')
+            rospy.loginfo('[sideways] verified xy=%.3f yaw=%.3f', err[0], err[1])
+            return True
+        except Exception as exc:
+            rospy.logerr('[sideways] %r', exc)
+            return self._nav_fail_stop(tag, goal, 'sideways exception')
 
     def _goto_channel(self, x, y, yaw, tag):
         """通道航点：独立超时 + 到点精度复核，仅通道段使用"""
