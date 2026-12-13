@@ -88,9 +88,9 @@ STARTUP_ROTATE_RETRIES = 2
 STARTUP_SETTLE_TIME = 1.0
 STARTUP_STABLE_WINDOW = 0.4
 STARTUP_STABLE_DELTA_DEG = 0.5
-# 启动行为（识别前）：先向前直线行走 70 cm，再原地旋转 90°，再后退 10 cm，最后开始图片识别。
+# 启动行为（识别前）：先向前直线行走 30 cm，再原地旋转 90°，再后退 10 cm，最后开始图片识别。
 # 前进/后退都用 /odom 位移闭环（复用 move_by_odom），不改变后续打靶流程。
-STARTUP_MOVE_DIST_M = 0.70   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
+STARTUP_MOVE_DIST_M = 0.30   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
 STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前），可用 ~startup_move_speed 覆盖
 # 旋转之后的后退距离：后退沿「旋转后的车头反方向」，目的是把题卡整体拉进画面
 STARTUP_BACK_DIST_M = 0.10   # 启动后退距离（米），可用 ~startup_back_dist 覆盖（填 0 即不后退）

@@ -4,7 +4,7 @@
 
 用途
 ----
-比赛流程启动时会先前进 startup_move_dist（navi.py: STARTUP_MOVE_DIST_M，默认 0.70 m）
+比赛流程启动时会先前进 startup_move_dist（navi.py: STARTUP_MOVE_DIST_M，默认 0.30 m）
 再旋转、再识别题卡。现场需要反复试「走多远题卡大小最合适」，改 launch 重启太慢，
 本工具在终端里逐步前进、实时读出 /odom 真实位移、并随手抓一帧图对比题卡大小，
 最后把累计值写回命令行的 startup_move_dist 即可。
