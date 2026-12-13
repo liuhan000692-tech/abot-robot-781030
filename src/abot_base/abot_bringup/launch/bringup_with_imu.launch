@@ -13,8 +13,12 @@
 
     <node pkg="tf" type="static_transform_publisher" name="base_imu_to_base_link"
         args="0.04 0 0 0 0  0 /base_link /imu_link 40" />  
+    <!-- 父帧必须是 base_link，子帧是 laser_link；原来写成 /laser_link /imu_link
+         会让 imu_link 出现两个父帧、并与 laser_link 互成父子，导致
+         imu_link->base_footprint 查不到、整棵 TF 树断裂（move_base 报
+         "Tf has two or more unconnected trees"），robot_pose_ekf 的 IMU 也无法激活 -->
     <node pkg="tf" type="static_transform_publisher" name="base_laser_to_base_link"
-        args="0.06 0 0.19 0 0 0 /laser_link /imu_link 40" />  
+        args="0.06 0 0.19 0 0 0 /base_link /laser_link 40" />  
 
 
     <node pkg="imu_filter_madgwick" type="imu_filter_node" name="imu_filter_madgwick" output="screen" respawn="false" >
