@@ -1406,7 +1406,11 @@ class navigation_demo():
                 aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
                 rospy.sleep(0.15)
                 self._fire('上膛', FIRE_CMD_RELOAD)
-            self._goto_checked(goals[4], '第一靶后过渡点 goals[4]')
+            # 两段直角贴墙转场：先沿 -x 直退到贴墙通道，再沿墙平移到下一靶同高度，
+            # 最后直进下一靶；单点过渡会斜切挡板端头，改成折线后车体全程平行于挡板
+            wall_x12 = goals[4][0]
+            self._goto_checked([wall_x12, goals[0][1], goals[0][2]], '贴墙通道（1→2 第一段）')
+            self._goto_checked([wall_x12, goals[1][1], goals[1][2]], '沿墙平移（1→2 第二段）')
             self._goto_checked(goals[1], '第二靶点 goals[1]')
             rospy.sleep(1)
             case = 1
@@ -1440,7 +1444,10 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-            self._goto_checked(goals[5], '第二靶后过渡点 goals[5]')
+            # 同第一靶：直退 → 沿墙平移 → 直进第三靶
+            wall_x23 = goals[5][0]
+            self._goto_checked([wall_x23, goals[1][1], goals[1][2]], '贴墙通道（2→3 第一段）')
+            self._goto_checked([wall_x23, goals[2][1], goals[2][2]], '沿墙平移（2→3 第二段）')
             self._goto_checked(goals[2], '第三靶点 goals[2]')
             rospy.sleep(AR1_POST_NAV_DELAY_SEC)
         except Exception as exc:

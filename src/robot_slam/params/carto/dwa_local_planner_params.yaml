@@ -18,21 +18,25 @@ DWAPlannerROS:
   acc_lim_theta: 3.0
   acc_lim_y: 2.5 
 
-  xy_goal_tolerance: 0.12
+  # 6 cm：防止没退到贴墙通道就提前判到达、直接斜切挡板端头
+  xy_goal_tolerance: 0.06
   yaw_goal_tolerance: 0.15
   latch_xy_goal_tolerance: false
 
 # Forward Simulation Parameters
-  sim_time: 2.0       
-  vx_samples: 20      
-  vy_samples: 6 
+  sim_time: 1.5
+  vx_samples: 20
+  vy_samples: 6
   vth_samples: 40
   controller_frequency: 10.0
 
 # Trajectory Scoring Parameters
-  path_distance_bias: 10.0     
-  goal_distance_bias: 20.0    
-  occdist_scale: 0.1       
+  # 紧跟全局路径优先（原 10.0），否则会拉直线抄近道切内弯
+  path_distance_bias: 32.0
+  # 降低「直奔目标」权重（原 20.0）
+  goal_distance_bias: 12.0
+  # 提高靠近挡板的惩罚（原 0.1），避免贴边擦过去
+  occdist_scale: 0.5
   forward_point_distance: 0.325 
   stop_time_buffer: 0.2  
   scaling_speed: 0.25   

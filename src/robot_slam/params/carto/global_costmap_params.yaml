@@ -4,7 +4,8 @@ global_costmap:
 
    update_frequency: 10.0
    publish_frequency: 10.0
-   resolution: 0.1
+   # 与静态地图 my_lab.yaml 的 0.02 对齐，避免 10 cm 粗栅格把挡板端头锯齿化
+   resolution: 0.02
 
    static_map: true
 
