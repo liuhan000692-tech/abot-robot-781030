@@ -1536,14 +1536,21 @@ class navigation_demo():
                 aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
                 rospy.sleep(0.15)
                 self._fire('上膛', FIRE_CMD_RELOAD)
-            # 双通道中心线转场（窄通道整改）：入口 → 沿通道中心线出口 → 下一靶。
-            # 不再用 goalList 里 0.025 的贴墙线（车体轮廓会与地图围挡重叠）。
-            # 任一段失败即停车终止，绝不继续发下一个航点。
-            if not self._goto_channel(self.corridor_12_x, goals[0][1], goals[0][2],
-                                      '第一通道入口（1→2）'):
+            # 过渡点转场（还原 goalList 的贴墙折线）：先直退到贴墙通道，
+            # 再沿墙平移到下一靶同高度，最后直进下一靶，车体全程平行于挡板。
+            # 过渡点 x 取 goals[4][0]，不再用 corridor_12_x 中心线 + 横移。
+            # 逐段检查返回值：任一段失败即停车终止，绝不继续发下一个航点。
+            if len(goals) < 6:
+                rospy.logerr('[转场] goalList 至少需要 6 项（索引 4/5 为贴墙过渡点），'
+                             '当前只有 %d 项，终止转场' % len(goals))
+                self._nav_fail_stop('第一靶转场', None, 'goalList 缺少过渡点')
                 return
-            if not self._cross_sideways(self.corridor_12_x, goals[0][1], goals[1][1], goals[1][2],
-                                      '第一通道出口（1→2）'):
+            wall_x12 = goals[4][0]
+            if not self._goto_checked([wall_x12, goals[0][1], goals[0][2]],
+                                      '贴墙通道（1→2 第一段）'):
+                return
+            if not self._goto_checked([wall_x12, goals[1][1], goals[1][2]],
+                                      '沿墙平移（1→2 第二段）'):
                 return
             if not self._goto_checked(goals[1], '第二靶点 goals[1]'):
                 return
@@ -1579,12 +1586,13 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-            # 同第一靶：入口 → 沿第二通道中心线出口 → 第三靶；失败即停车终止
-            if not self._goto_channel(self.corridor_23_x, goals[1][1], goals[1][2],
-                                      '第二通道入口（2→3）'):
+            # 同第一靶：直退 → 沿墙平移 → 直进第三靶；失败即停车终止
+            wall_x23 = goals[5][0]
+            if not self._goto_checked([wall_x23, goals[1][1], goals[1][2]],
+                                      '贴墙通道（2→3 第一段）'):
                 return
-            if not self._cross_sideways(self.corridor_23_x, goals[1][1], goals[2][1], goals[2][2],
-                                      '第二通道出口（2→3）'):
+            if not self._goto_checked([wall_x23, goals[2][1], goals[2][2]],
+                                      '沿墙平移（2→3 第二段）'):
                 return
             if not self._goto_checked(goals[2], '第三靶点 goals[2]'):
                 return
