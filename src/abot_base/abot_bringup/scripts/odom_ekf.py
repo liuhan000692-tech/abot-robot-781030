@@ -1,6 +1,10 @@
-#!/usr/bin/env python
+#!/usr/bin/env python2
 # -*- coding: utf-8 -*-
 """odom_ekf.py - 把 robot_pose_ekf 融合结果重发布为 nav_msgs/Odometry，并补出 twist。
+
+注意 shebang 必须是 python2：本机 PATH 里 `python` 指向 Anaconda 的 Python 3.9，
+用 `#!/usr/bin/env python` 会让 `import tf` 失败（PyInit__tf2 动态模块导出名不匹配），
+节点启动即退出、/odom 一个 publisher 都没有——正是启动前进时「未收到 /odom」的根因。
 
 原版（Pi Robot / Patrick Goebel, 2012）只做 pose 类型转换：
     odom.pose = msg.pose
