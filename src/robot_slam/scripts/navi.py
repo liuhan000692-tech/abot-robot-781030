@@ -2155,6 +2155,7 @@ class navigation_demo():
             age_txt = '定位年龄 TF=%.2f s' % age
         with self._snap_lock:
             last_cmd = self.cmd_vel_rx[-1] if self.cmd_vel_rx else None
+            cmd_samples = list(self.cmd_vel_rx)
             twist = self.odom_twist
             twist_t = self.odom_twist_t
         now = rospy.get_time()
@@ -2171,6 +2172,24 @@ class navigation_demo():
         rospy.loginfo('[NAV] 目标 x=%.3f y=%.3f | %s | %s | %s | %s | %s %s | 剩余 %.1f s' % (
             p[0], p[1], cur_txt, err_txt, cmd_txt, act_txt, age_txt, amcl_txt,
             max(0.0, deadline - now)))
+        # 速度指令更新频率：底盘 cmd_last_time=250 ms，超过就自动停车，
+        # 表现为「走一下停一下」、原地旋转极慢，最后把 move_base 的振荡计时走满。
+        # 只取最近 3 s 的样本，避免把启动阶段 navi.py 自己发的停车指令算进来。
+        recent = [c for c in cmd_samples if now - c[0] <= 3.0]
+        if len(recent) >= 2:
+            intervals = [recent[i][0] - recent[i - 1][0]
+                         for i in range(1, len(recent))
+                         if recent[i][0] > recent[i - 1][0]]
+            if intervals:
+                avg_dt = sum(intervals) / float(len(intervals))
+                max_dt = max(intervals)
+                freq = 1.0 / avg_dt if avg_dt > 1e-6 else 0.0
+                rospy.loginfo('[CMD诊断] 指令频率=%.2f Hz 平均间隔=%.3f s 最大间隔=%.3f s 样本=%d' % (
+                    freq, avg_dt, max_dt, len(recent)))
+                if max_dt > 0.25:
+                    rospy.logwarn_throttle(2.0,
+                        '[CMD诊断] 速度指令最大间隔 %.3f s 超过底盘 cmd_last_time=250 ms，'
+                        '底盘会中途自动停车，需降低 DWA 计算负载或排查控制循环丢拍' % max_dt)
         return
 
     def _nav_fail_stop(self, tag, p=None, reason=None):

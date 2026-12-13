@@ -7,8 +7,14 @@ controller_patience: 15.0
 planner_frequency: 5.0
 planner_patience: 5.0
 
-oscillation_timeout: 10.0
-oscillation_distance: 0.2
+# 振荡保护：move_base 只按 XY 曼哈顿位移重置计时，原地旋转不会重置
+# （melodic move_base.cpp 中 last_oscillation_reset_ 由 |dx|+|dy| > oscillation_distance 触发）。
+# 首目标点实测：位置误差已收敛到 1.1 cm，航向从 69° 转到 23.6° 的 9.5 s 里
+# 平移不足 20 cm，10 s 计时器走满后直接 ABORTED（Robot is oscillating）。
+# 放宽到 25 s 覆盖「到点后原地摆正」的整段，距离阈值同时收窄到 0.10 m，
+# 让任何真实的平移动作都能及时重置计时。保留保护，不置 0。
+oscillation_timeout: 25.0
+oscillation_distance: 0.10
 
 base_local_planner: "dwa_local_planner/DWAPlannerROS"
 

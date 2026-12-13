@@ -32,10 +32,14 @@ DWAPlannerROS:
   # 1.0 s（原 1.5）：窄通道里预测越远越容易被挡板端头「吓住」而改道，
   # 1 s 只覆盖约 1 步微调距离，配合低速才能在通道内稳住
   sim_time: 1.0
-  vx_samples: 21
-  # 麦轮横移是过通道的关键动作，6 个采样点太粗（几乎采不到小横移），加到 21
-  vy_samples: 21
-  vth_samples: 40
+  # 采样数按 holonomic 三轴相乘：原 21 x 21 x 40 = 17640 组/周期，
+  # 0.1 s 控制周期内算不完，实测 /cmd_vel 间隔有 16/35 条超过 0.25 s（最长 0.59 s）；
+  # 底盘 cmd_last_time=250 ms 无新指令即自动停车，于是「走一下停一下」、原地旋转
+  # 极慢，最终把振荡计时走满。降为 15 x 11 x 20 = 3300 组（约 1/5）。
+  vx_samples: 15
+  # 麦轮横移是过通道的关键动作，11 个采样仍能分辨 0.05 m/s 级小横移
+  vy_samples: 11
+  vth_samples: 20
   controller_frequency: 10.0
 
 # Trajectory Scoring Parameters
