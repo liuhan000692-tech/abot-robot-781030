@@ -6,19 +6,38 @@
 # Compiled at: 2026-10-30 16:07:35
 import rospy, math, actionlib, serial, time, sys
 from std_msgs.msg import String
-serialPort = '/dev/shoot'
+serialPort = '/dev/shoot'   # 默认炮串口，可用 ~shoot_port 覆盖
 baudRate = 9600
 # 炮机构指令帧（8 字节定长，末字节为校验和）：0x12=开炮，0x11=上膛/复位
 FIRE_CMD_SHOOT = '\x55\x01\x12\x00\x00\x00\x01\x69'
 FIRE_CMD_RELOAD = '\x55\x01\x11\x00\x00\x00\x01\x68'
-try:
-    ser = serial.Serial(port=serialPort, baudrate=baudRate, parity='N', bytesize=8, stopbits=1)
-except (serial.SerialException, OSError) as exc:
-    _msg = '[炮串口] 打开 %s 失败（%d 8N1）：%s；请确认设备存在、当前用户在 dialout 组、且没有其它节点占用（ls -l %s）' % (
-     serialPort, baudRate, exc, serialPort)
-    rospy.logerr(_msg)
-    sys.stderr.write(_msg + '\n')
-    sys.exit(2)
+# 炮串口在 rospy.init_node 之后由 open_gun_serial() 打开。
+# None = 「无炮调试模式」：开炮/上膛只记录日志、不发送，台架调导航时不会因炮口没插而整局退出。
+ser = None
+
+
+def open_gun_serial(port=None, baud=None):
+    """打开炮串口；失败返回 None（不结束进程），原因写 stderr 与 /rosout。
+
+    原先在 import 阶段直接 sys.exit(2)，导致炮口没插时连导航都跑不起来；
+    现在是否致命由调用方按 ~shoot_require 决定。
+    """
+    global ser
+    port = port or serialPort
+    baud = int(baud or baudRate)
+    try:
+        ser = serial.Serial(port=port, baudrate=baud, parity='N', bytesize=8, stopbits=1)
+        return ser
+    except (serial.SerialException, OSError) as exc:
+        ser = None
+        msg = ('[炮串口] 打开 %s 失败（%d 8N1）：%s；请确认设备存在、当前用户在 dialout 组、'
+               '且没有其它节点占用（ls -l %s）' % (port, baud, exc, port))
+        sys.stderr.write(msg + '\n')
+        try:
+            rospy.logerr(msg)
+        except Exception:
+            pass
+        return None
 from actionlib_msgs.msg import *
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import Path, Odometry
@@ -1348,6 +1367,11 @@ class navigation_demo():
         """
         hex_str = ' '.join('%02X' % ord(ch) for ch in cmd)
         t0 = rospy.get_time()
+        if ser is None:
+            # 无炮调试模式：指令只记录不发送，保证导航/识别流程能完整跑通
+            self._ser_err += 1
+            rospy.logwarn('[炮串口] 无炮调试模式，跳过「%s」：%s（未连接炮串口）' % (name, hex_str))
+            return False
         try:
             ret = ser.write(cmd)
             cost = (rospy.get_time() - t0) * 1000.0
@@ -1897,6 +1921,15 @@ if __name__ == '__main__':
     rospy.init_node('navigation_demo', anonymous=True)
     # 会话开头打印源码版本，便于把真机日志与仓库提交对上
     rospy.loginfo('[会话] navi.py 版本 %s（Git 提交）' % _git_revision())
+    # 炮串口：设备名与「缺失是否致命」都走参数，便于台架无炮调试与正式比赛切换
+    _gun_port = rospy.get_param('~shoot_port', serialPort)
+    _gun_require = str(rospy.get_param('~shoot_require', False)).lower() in ('true', '1', 'yes', 'on')
+    if open_gun_serial(_gun_port) is None:
+        if _gun_require:
+            rospy.logerr('[炮串口] %s 未连接，且 ~shoot_require=true，按配置终止' % _gun_port)
+            sys.exit(2)
+        rospy.logwarn('[炮串口] %s 未连接：进入「无炮调试模式」，开炮/上膛只记录不发送；'
+                      '正式比赛请接好设备或设 ~shoot_require:=true' % _gun_port)
     # 语音话术与等待上限走参数：赛前公布统一话术后改 launch 即可，不必改源码
     SPEECH_START = rospy.get_param('~speech_start', SPEECH_START)
     SPEECH_TARGET_FMT = rospy.get_param('~speech_target_fmt', SPEECH_TARGET_FMT)
@@ -2086,10 +2119,14 @@ if __name__ == '__main__':
         # 提示项（不就绪仅告警，不阻塞）：音频模块连接、靶位编号、AMCL 定位。
         deadline = rospy.get_time() + 30.0
         while not rospy.is_shutdown():
-            try:
-                ser_ok = bool(ser.is_open)
-            except AttributeError:
-                ser_ok = ser.isOpen()
+            if ser is None:
+                # 无炮调试模式：炮串口缺失不作为启动阻塞项（开炮指令会被 _fire 跳过）
+                ser_ok = True
+            else:
+                try:
+                    ser_ok = bool(ser.is_open)
+                except AttributeError:
+                    ser_ok = ser.isOpen()
             odom_ok = navi.odom_x is not None and navi.odom_yaw is not None
             mb_ok = bool(navi.move_base.wait_for_server(rospy.Duration(0.5)))
             if ser_ok and odom_ok and mb_ok:
