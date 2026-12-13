@@ -1545,7 +1545,8 @@ class navigation_demo():
                 return
             # 过渡点转场（还原 goalList 的贴墙折线）：先直退到贴墙通道，
             # 再沿墙平移到下一靶同高度，最后直进下一靶，车体全程平行于挡板。
-            # 过渡点 x 取 goals[4][0]，不再用 corridor_12_x 中心线 + 横移。
+            # 过渡点的 x 与到达朝向都取 goals[4]：x=goals[4][0]、yaw=goals[4][2]，
+            # 让这两段保持过渡点自己的朝向，不再被下一靶的 yaw 覆盖。
             # 逐段检查返回值：任一段失败即停车终止，绝不继续发下一个航点。
             if len(goals) < 6:
                 rospy.logerr('[转场] goalList 至少需要 6 项（索引 4/5 为贴墙过渡点），'
@@ -1553,10 +1554,11 @@ class navigation_demo():
                 self._nav_fail_stop('第一靶转场', None, 'goalList 缺少过渡点')
                 return
             wall_x12 = goals[4][0]
-            if not self._goto_checked([wall_x12, goals[0][1], goals[0][2]],
+            wall_yaw12 = goals[4][2]
+            if not self._goto_checked([wall_x12, goals[0][1], wall_yaw12],
                                       '贴墙通道（1→2 第一段）'):
                 return
-            if not self._goto_checked([wall_x12, goals[1][1], goals[1][2]],
+            if not self._goto_checked([wall_x12, goals[1][1], wall_yaw12],
                                       '沿墙平移（1→2 第二段）'):
                 return
             if not self._goto_checked(goals[1], '第二靶点 goals[1]'):
@@ -1597,11 +1599,18 @@ class navigation_demo():
             if not self._transition_back_off('第二靶后'):
                 return
             # 同第一靶：直退 → 沿墙平移 → 直进第三靶；失败即停车终止
+            # 过渡点 x 与朝向同样取 goals[5]（x=goals[5][0]、yaw=goals[5][2]）
+            if len(goals) < 6:
+                rospy.logerr('[转场] goalList 至少需要 6 项（索引 4/5 为贴墙过渡点），'
+                             '当前只有 %d 项，终止转场' % len(goals))
+                self._nav_fail_stop('第二靶转场', None, 'goalList 缺少过渡点')
+                return
             wall_x23 = goals[5][0]
-            if not self._goto_checked([wall_x23, goals[1][1], goals[1][2]],
+            wall_yaw23 = goals[5][2]
+            if not self._goto_checked([wall_x23, goals[1][1], wall_yaw23],
                                       '贴墙通道（2→3 第一段）'):
                 return
-            if not self._goto_checked([wall_x23, goals[2][1], goals[2][2]],
+            if not self._goto_checked([wall_x23, goals[2][1], wall_yaw23],
                                       '沿墙平移（2→3 第二段）'):
                 return
             if not self._goto_checked(goals[2], '第三靶点 goals[2]'):
