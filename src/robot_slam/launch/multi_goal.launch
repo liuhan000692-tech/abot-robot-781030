@@ -1,10 +1,10 @@
 <launch>
   <!-- 启动流程：前进 -> 旋转 +90° -> 后退 -> 识别 -> 播报靶位 -> 三个点位打靶
        现场可直接用命令行覆盖，无需改文件：
-       roslaunch robot_slam multi_goal.launch startup_move_dist:=0.75 startup_back_dist:=0.10 -->
+       roslaunch robot_slam multi_goal.launch startup_move_dist:=0.40 startup_back_dist:=0.20 -->
   <arg name="startup_move_dist" default="0.30"/>
   <arg name="startup_move_speed" default="0.15"/>
-  <arg name="startup_back_dist" default="0.10"/>
+  <arg name="startup_back_dist" default="0.20"/>
   <arg name="startup_back_speed" default="0.15"/>
 
   <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
@@ -26,7 +26,7 @@
       <param name="startup_settle_time" value="1.0"/>
 
       <!-- 启动前进：现场按抓图（abot_vlm/temp/vl_now.jpg）微调距离，不必改源码。
-           0.30 m 为当前设置（配合旋转后 0.10 m 后退，见下方 startup_back_dist），
+           0.30 m 为当前设置（配合旋转后 0.20 m 后退，见下方 startup_back_dist），
            题卡大小以现场抓图为准，需要近一点就命令行加大本值。
            标定标准：题卡居中、占画面宽 50%~75%、小字不裁边，且车体与围挡留 ≥15 cm。
            速度 0.25~0.30 m/s 可省 1.5~2 s，但需台架确认不打滑、停车不过冲后再改。
@@ -35,7 +35,7 @@
       <param name="startup_move_dist" value="$(arg startup_move_dist)"/>
       <param name="startup_move_speed" value="$(arg startup_move_speed)"/>
 
-      <!-- 启动后退：旋转结束、识别开始之前再往后倒一段（默认 10 cm），
+      <!-- 启动后退：旋转结束、识别开始之前再往后倒一段（默认 20 cm），
            沿「旋转后的车头反方向」，把题卡整体拉进画面。
            填 0 即取消后退；后退位移会一并补偿进 /initialpose，
            与前进不是同一方向（差 90°），不能相互抵消。 -->

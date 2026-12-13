@@ -88,12 +88,12 @@ STARTUP_ROTATE_RETRIES = 2
 STARTUP_SETTLE_TIME = 1.0
 STARTUP_STABLE_WINDOW = 0.4
 STARTUP_STABLE_DELTA_DEG = 0.5
-# 启动行为（识别前）：先向前直线行走 30 cm，再原地旋转 90°，再后退 10 cm，最后开始图片识别。
+# 启动行为（识别前）：先向前直线行走 30 cm，再原地旋转 90°，再后退 20 cm，最后开始图片识别。
 # 前进/后退都用 /odom 位移闭环（复用 move_by_odom），不改变后续打靶流程。
 STARTUP_MOVE_DIST_M = 0.30   # 启动向前直线行走距离（米），可用 ~startup_move_dist 覆盖
 STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前），可用 ~startup_move_speed 覆盖
 # 旋转之后的后退距离：后退沿「旋转后的车头反方向」，目的是把题卡整体拉进画面
-STARTUP_BACK_DIST_M = 0.10   # 启动后退距离（米），可用 ~startup_back_dist 覆盖（填 0 即不后退）
+STARTUP_BACK_DIST_M = 0.20   # 启动后退距离（米），可用 ~startup_back_dist 覆盖（填 0 即不后退）
 STARTUP_BACK_SPEED = 0.15    # 启动后退速度（m/s），可用 ~startup_back_speed 覆盖
 # 走不满目标距离时的处置门限：只有「几乎没动」才终止整个流程；
 # 差几厘米继续旋转+识图（相机视野能覆盖），打滑 1~2 cm 不该让整局报废
@@ -1966,7 +1966,7 @@ if __name__ == '__main__':
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATED, expected=STARTUP_PHASE_ROTATING):
             sys.exit(1)
         rospy.loginfo('启动旋转完成且姿态稳定')
-    # 旋转后、识别前：再后退一段（默认 10 cm），把题卡整体拉进画面
+    # 旋转后、识别前：再后退一段（默认 20 cm），把题卡整体拉进画面
     back_moved = 0.0
     did_back = False
     if do_vision:
@@ -1982,7 +1982,7 @@ if __name__ == '__main__':
                     expected=STARTUP_PHASE_ROTATED if do_startup_rotate else STARTUP_PHASE_BOOT):
                 sys.exit(1)
             did_back = True
-            # 后退距离小（10 cm 量级），容差收严到 1 cm，否则 2 cm 容差就是 20% 误差
+            # 后退距离小（10~20 cm 量级），容差收严到 1 cm，否则 2 cm 容差就是 10%~20% 误差
             back_moved = navi.move_by_odom(-startup_back_speed, 0.0, startup_back_dist,
                                            tol_m=0.01, log_tag='启动后退')
             if back_moved < startup_back_dist - END_MOVE_TOL_M:
