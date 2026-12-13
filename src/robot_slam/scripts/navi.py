@@ -442,6 +442,7 @@ class navigation_demo():
         self.amcl_rx_t = None          # 上一次收到 /amcl_pose 的墙钟时间
         self.odom_twist = (0.0, 0.0, 0.0)  # /odom 实际速度，供导航诊断日志
         self.odom_twist_t = None
+        self.odom_stamp_change_t = None     # header.stamp 最近一次推进的时刻
         # /odom_valid：odom_ekf 独立发布的里程计有效状态；None = 没有该话题（兼容旧部署）
         self.odom_valid = None
         self.odom_valid_rx_t = None
@@ -547,6 +548,7 @@ class navigation_demo():
             # header.stamp 是否在推进：缓存重发时收包仍在，但时间戳不会前进
             if self.odom_msg_stamp is None or stamp > self.odom_msg_stamp + 1e-06:
                 self.odom_stamp_advances += 1
+                self.odom_stamp_change_t = rospy.get_time()
             self.odom_msg_stamp = stamp
             # 实际速度：诊断日志与「停稳再复核」都靠它；旧版 /odom 该字段恒为 0
             self.odom_twist = (msg.twist.twist.linear.x, msg.twist.twist.linear.y,
@@ -562,6 +564,66 @@ class navigation_demo():
         if not msg.data:
             rospy.logwarn_throttle(2.0, '[里程计] /odom_valid=False：位姿输入断流，导航结果不可信')
         return
+
+    def _odom_health(self, now=None):
+        """里程计健康检查（不依赖 odom_ekf 是否还活着）：返回 (ok, reason)。
+
+        odom_ekf 崩溃时它自己发不出 False，所以除了 /odom_valid 还要独立检查
+        「收帧是否超时」「header.stamp 是否还在推进」——这两项能覆盖节点直接退出的情况。
+        """
+        now = rospy.get_time() if now is None else float(now)
+        with self._snap_lock:
+            frames = self.odom_frames
+            last_t = self.odom_last_t
+            stamp_change_t = self.odom_stamp_change_t
+            stamp = self.odom_msg_stamp
+            valid = self.odom_valid
+            valid_t = self.odom_valid_rx_t
+        conns = self.odom_sub.get_num_connections()
+        if frames == 0 or last_t is None:
+            return False, '/odom 未收到任何数据（订阅连接数 %d）' % conns
+        age = now - last_t
+        if age > 0.5:
+            return False, '/odom 断流 %.2f s（订阅连接数 %d）' % (age, conns)
+        if stamp_change_t is None or now - stamp_change_t > 0.5:
+            return False, '/odom header.stamp 已 %.2f s 未推进（疑似缓存重发）' % (
+                -1.0 if stamp_change_t is None else now - stamp_change_t)
+        if valid is not None and valid_t is not None:
+            if now - valid_t > 1.0:
+                return False, '/odom_valid 停止更新 %.2f s（odom_ekf 可能已退出）' % (now - valid_t)
+            if valid is False:
+                return False, '/odom_valid=False（odom_ekf 判定位姿输入断流）'
+        return True, '帧数 %d，最新 %.2f s 前，stamp=%.3f' % (
+            frames, age, stamp if stamp is not None else -1.0)
+
+    def log_odom_topics(self):
+        """打印 odom 相关话题清单，定位「谁在发、谁没发」"""
+        try:
+            topics = rospy.get_published_topics()
+        except Exception as exc:
+            rospy.logerr('[里程计排查] 查询话题列表失败：%s' % exc)
+            return
+        hits = [(t, ty) for t, ty in topics if ('odom' in t.lower() or 'imu' in t.lower())]
+        if hits:
+            rospy.logerr('[里程计排查] 当前在发布的 odom/imu 话题：%s' % ', '.join(
+                '%s(%s)' % (t, ty) for t, ty in sorted(hits)))
+        else:
+            rospy.logerr('[里程计排查] 没有任何 odom/imu 相关话题在发布：先看 robot_with_imu.launch 终端')
+        rospy.logerr('[里程计排查] /odom 订阅连接数=%d，/odom_valid=%s' % (
+            self.odom_sub.get_num_connections(), self.odom_valid))
+        return
+
+    def wait_odom_ready(self, timeout=10.0):
+        """启动闸门：/odom 有发布者、有数据、时间戳在推进，且未被判为无效"""
+        deadline = rospy.get_time() + float(timeout)
+        last_reason = '未开始检查'
+        while not rospy.is_shutdown() and rospy.get_time() < deadline:
+            ok, reason = self._odom_health()
+            if ok:
+                return True, reason
+            last_reason = reason
+            rospy.sleep(0.1)
+        return False, last_reason
 
     def _cmd_vel_cb(self, msg):
         """记录 /cmd_vel 实际消息（含本节点自己发布的回环），用于判断同窗口有无其它速度源"""
@@ -2042,6 +2104,12 @@ class navigation_demo():
             if not within_budget(deadline, now):
                 rospy.logwarn('[停稳] 航点预算已用尽，仍未确认停稳：%s' % self._settle.last_reason)
                 return False
+            odom_ok, odom_reason = self._odom_health(now)
+            if not odom_ok:
+                # 里程计不可信时既不能判停稳，也不能继续下一段
+                self._settle.fail('里程计异常：%s' % odom_reason)
+                rospy.logwarn('[停稳] 里程计异常：%s' % odom_reason)
+                return False
             with self._snap_lock:
                 twist = self.odom_twist
                 twist_t = self.odom_twist_t
@@ -2209,11 +2277,9 @@ class navigation_demo():
                 last_diag = now
                 # 里程计断流时主动停车：不能等 move_base 自己报错，更不能让 DWA 拿着
                 # 旧 odom 继续推算轨迹
-                with self._snap_lock:
-                    valid = self.odom_valid
-                    valid_t = self.odom_valid_rx_t
-                if valid is False and valid_t is not None and now - valid_t < 1.0:
-                    rospy.logerr('[导航系统] /odom_valid=False（里程计断流），主动取消目标 %s 并停车' % p)
+                odom_ok, odom_reason = self._odom_health(now)
+                if not odom_ok:
+                    rospy.logerr('[导航系统] 里程计异常（%s），主动取消目标 %s 并停车' % (odom_reason, p))
                     self.move_base.cancel_goal()
                     self.move_base.wait_for_result(rospy.Duration(1.0))
                     self._stop_base()
@@ -2289,10 +2355,16 @@ if __name__ == '__main__':
     moved = 0.0
     if do_vision:
         # ---- 任务启动闸门 ----
-        # 底层驱动加载完成（navigation_demo 构造返回：炮机构串口已打开、
-        # move_base 服务已连接、/odom 与相机等话题订阅已建立）后，显示提示并等待输入。
-        # 仅输入 1 才触发任务流程（前进 60 cm -> 旋转 -> 大模型识别 -> 后续打靶）；
-        # 输入其它内容则继续等待，小车保持停止（此前未发布过任何速度指令）。
+        # 先确认 /odom 真的有数据，再提示输入 1。原来只检查「订阅已建立」就打印
+        # 「底层驱动加载完成」，里程计没数据时照样放行，等启动前进才发现问题并直接退出。
+        odom_ok, odom_reason = navi.wait_odom_ready(timeout=10.0)
+        if not odom_ok:
+            rospy.logerr('[启动检查] /odom 未就绪：%s' % odom_reason)
+            navi.log_odom_topics()
+            rospy.logerr('[启动检查] 小车保持停止并退出：检查 robot_with_imu.launch 终端里 '
+                         'odom_ekf / robot_pose_ekf 的报错，以及 /wheel_odom、/imu/data 是否有数据')
+            sys.exit(1)
+        rospy.loginfo('[启动检查] /odom 已就绪：%s；move_base 服务已连接', odom_reason)
         rospy.loginfo('[启动检查] 底层驱动加载完成，等待启动指令')
         try:
             user_input = raw_input('请输入1启动任务: ')
@@ -2325,11 +2397,10 @@ if __name__ == '__main__':
         startup_move_speed = float(rospy.get_param('~startup_move_speed', STARTUP_MOVE_SPEED))
         rospy.loginfo('[启动前进] 目标 %.2f m，速度 %.2f m/s（参数 ~startup_move_dist / ~startup_move_speed）' % (
          startup_move_dist, startup_move_speed))
-        deadline = rospy.get_time() + 10.0
-        while (navi.odom_x is None or navi.odom_y is None) and not rospy.is_shutdown() and rospy.get_time() < deadline:
-            rospy.sleep(0.05)
-        if navi.odom_x is None or navi.odom_y is None:
-            rospy.logerr('[启动前进] 10 秒内未收到 /odom 位置反馈，取消后续流程')
+        odom_ok, odom_reason = navi.wait_odom_ready(timeout=10.0)
+        if not odom_ok:
+            rospy.logerr('[启动前进] /odom 不可用（%s），取消后续流程' % odom_reason)
+            navi.log_odom_topics()
             sys.exit(1)
         moved = navi.move_by_odom(startup_move_speed, 0.0, startup_move_dist, log_tag='启动前进')
         if moved < STARTUP_MOVE_MIN_M:

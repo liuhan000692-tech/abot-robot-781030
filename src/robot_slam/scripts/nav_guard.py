@@ -68,7 +68,8 @@ class SettleChecker(object):
     def last_reason(self):
         return self._reason
 
-    def _fail(self, reason):
+    def fail(self, reason):
+        """外部判定失败（如里程计健康检查不通过）：清零连续计时并记录原因"""
         self._t0 = None
         self._settled = False
         self._reason = reason
@@ -77,19 +78,19 @@ class SettleChecker(object):
     def update(self, now, twist, twist_t, valid=None, stamp_advances=None):
         """喂一次采样，返回是否已连续停稳 hold_sec 秒"""
         if valid is False:
-            return self._fail('里程计有效标志为 False（odom_ekf 判定断流）')
+            return self.fail('里程计有效标志为 False（odom_ekf 判定断流）')
         if twist_t is None:
-            return self._fail('没有 /odom 速度数据')
+            return self.fail('没有 /odom 速度数据')
         age = float(now) - float(twist_t)
         if age > self.odom_max_age:
-            return self._fail('里程计数据过期 %.2f s（上限 %.2f s）' % (age, self.odom_max_age))
+            return self.fail('里程计数据过期 %.2f s（上限 %.2f s）' % (age, self.odom_max_age))
         if stamp_advances is not None:
             if self._last_adv is not None and stamp_advances <= self._last_adv:
-                return self._fail('里程计 header.stamp 未推进（疑似缓存重发）')
+                return self.fail('里程计 header.stamp 未推进（疑似缓存重发）')
             self._last_adv = stamp_advances
         tx, ty, tw = twist
         if abs(tx) > self.v_tol or abs(ty) > self.v_tol or abs(tw) > self.w_tol:
-            return self._fail('仍在运动 vx=%.3f vy=%.3f wz=%.3f（阈值 %.2f/%.2f）' % (
+            return self.fail('仍在运动 vx=%.3f vy=%.3f wz=%.3f（阈值 %.2f/%.2f）' % (
                 tx, ty, tw, self.v_tol, self.w_tol))
         if self._t0 is None:
             self._t0 = float(now)

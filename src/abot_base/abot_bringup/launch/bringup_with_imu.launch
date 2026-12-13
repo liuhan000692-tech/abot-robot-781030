@@ -37,10 +37,15 @@
 
     <!-- odom_ekf 把融合位姿转成 Odometry，并补出 DWA 需要的 twist：
          output(/odom) 位姿不变、twist 补为真实速度（其它模块不受影响）；
-         output_nav(/odom_nav) 同一份数据，供 move_base 的 DWAPlannerROS/odom_topic 使用 -->
+         output_nav(/odom_nav) 同一份数据，供 move_base 的 DWAPlannerROS/odom_topic 使用；
+         output_valid(/odom_valid) 里程计有效状态，断流时为 False，navi.py 据此停车 -->
     <node pkg="abot_bringup" type="odom_ekf.py" name="odom_ekf" output="screen">
         <remap from="input" to="robot_pose_ekf/odom_combined"/>
+        <!-- 兼容：部分版本 robot_pose_ekf 把融合结果发在全局 /odom_combined，
+             两路都收，同一帧按 header.stamp 去重 -->
+        <remap from="input_alt" to="odom_combined"/>
         <remap from="output" to="odom"/>
         <remap from="output_nav" to="odom_nav"/>
+        <remap from="output_valid" to="odom_valid"/>
     </node> 
 </launch>
