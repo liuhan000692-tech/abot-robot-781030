@@ -597,20 +597,28 @@ class navigation_demo():
             frames, age, stamp if stamp is not None else -1.0)
 
     def log_odom_topics(self):
-        """打印 odom 相关话题清单，定位「谁在发、谁没发」"""
+        """打印 odom 链路上每个话题的发布者/订阅者，直接区分「节点没运行」和「节点在跑但没数据」"""
         try:
-            topics = rospy.get_published_topics()
+            _, _, state = rospy.get_master().getSystemState()
         except Exception as exc:
-            rospy.logerr('[里程计排查] 查询话题列表失败：%s' % exc)
+            rospy.logerr('[里程计排查] 查询 Master 失败：%s' % exc)
             return
-        hits = [(t, ty) for t, ty in topics if ('odom' in t.lower() or 'imu' in t.lower())]
-        if hits:
-            rospy.logerr('[里程计排查] 当前在发布的 odom/imu 话题：%s' % ', '.join(
-                '%s(%s)' % (t, ty) for t, ty in sorted(hits)))
-        else:
-            rospy.logerr('[里程计排查] 没有任何 odom/imu 相关话题在发布：先看 robot_with_imu.launch 终端')
-        rospy.logerr('[里程计排查] /odom 订阅连接数=%d，/odom_valid=%s' % (
-            self.odom_sub.get_num_connections(), self.odom_valid))
+        pubs = dict((t, nodes) for t, nodes in state[0])
+        subs = dict((t, nodes) for t, nodes in state[1])
+        for topic in ('/odom', '/odom_nav', '/odom_valid', '/output_valid',
+                      '/robot_pose_ekf/odom_combined', '/odom_combined',
+                      '/wheel_odom', '/imu/data'):
+            rospy.logerr('[里程计排查] %s 发布=[%s] 订阅=[%s]' % (
+                topic,
+                ','.join(pubs.get(topic) or []) or '无',
+                ','.join(subs.get(topic) or []) or '无'))
+        if not pubs.get('/odom'):
+            rospy.logerr('[里程计排查] 结论：没有任何节点在发布 /odom，说明 odom_ekf.py 根本没在运行'
+                         '（不是「没数据」）。去 robot_with_imu.launch 终端看 odom_ekf 是否报错退出；'
+                         '现场可 `roscd abot_bringup && python scripts/odom_ekf.py` 前台复现堆栈')
+        elif not pubs.get('/odom_valid'):
+            rospy.logerr('[里程计排查] 结论：/odom 有发布者但 /odom_valid 不存在，运行的是旧版 odom_ekf.py'
+                         '（未重启 bringup），断流保护不可用')
         return
 
     def wait_odom_ready(self, timeout=10.0):
