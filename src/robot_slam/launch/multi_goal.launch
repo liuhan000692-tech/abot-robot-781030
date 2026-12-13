@@ -57,11 +57,18 @@
       <param name="initial_pose_yaw" value="0.0"/>
 
       <!-- 识别前：先原地逆时针旋转 +90 度，稳定后再后退（见下方 startup_back_dist），
-           之后才触发识别（navi.py 中 STARTUP_ROTATE_BEFORE_VISION=True） -->
-      <param name="startup_rotate_speed" value="0.5"/>
+           之后才触发识别（navi.py 中 STARTUP_ROTATE_BEFORE_VISION=True）。
+           旋转角速度原 0.5 rad/s，按需求提高 30% 到 0.65（实测 90° 约 9~10 s，
+           底盘实际只跑到指令的 40%~50%）。车身晃动明显或到位超差就回退到 0.5。 -->
+      <param name="startup_rotate_speed" value="0.65"/>
       <param name="startup_rotate_tolerance" value="1.5"/>
       <param name="startup_rotate_timeout" value="12.0"/>
       <param name="startup_settle_time" value="1.0"/>
+
+      <!-- 离靶原地旋转（后退 50 cm 后的 90°）最大角速度：与启动旋转同源（原 0.5），
+           同样 +30% 取 0.65；离靶动作的后退距离/角度/后退速度用源码默认值
+           （0.50 m / -90° / 0.15 m/s），需要现场改动再加同名 param 覆盖。 -->
+      <param name="transition_rotate_speed" value="0.65"/>
 
       <!-- 启动前进：现场按抓图（abot_vlm/temp/vl_now.jpg）微调距离，不必改源码。
            0.30 m 为当前设置（配合旋转后 0.20 m 后退，见下方 startup_back_dist），

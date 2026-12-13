@@ -117,7 +117,10 @@ NAV_ONLY = False
 AUTO_FLOW = True
 STARTUP_ROTATE_BEFORE_VISION = True
 STARTUP_ROTATE_ANGLE = 90.0
-STARTUP_ROTATE_MAX_SPEED = 0.5
+# 原地旋转最大角速度（rad/s）：原 0.5，实测 90° 要 9~10 s（底盘实际只跑到指令的
+# 40%~50%），按需求提高 30% 到 0.65。启动旋转与离靶旋转共用此默认值，
+# 现场可用 ~startup_rotate_speed / ~transition_rotate_speed 单独覆盖。
+STARTUP_ROTATE_MAX_SPEED = 0.65
 STARTUP_ROTATE_MIN_SPEED = 0.05
 STARTUP_ROTATE_TOL_DEG = 1.5
 STARTUP_ROTATE_TIMEOUT = 12.0
@@ -439,10 +442,13 @@ class navigation_demo():
         self.corridor_arrive_xy = float(rospy.get_param('~corridor_arrive_xy', 0.06))
         self.corridor_arrive_yaw = float(rospy.get_param('~corridor_arrive_yaw', 0.12))
         self.nav_timeout = float(rospy.get_param('~nav_timeout_sec', 60.0))
-        # 射击完成后、开始导航前的离靶动作：直退距离、原地旋转角（负数为顺时针）、后退速度
+        # 射击完成后、开始导航前的离靶动作：直退距离、原地旋转角（负数为顺时针）、
+        # 后退速度、原地旋转最大角速度（与启动旋转共用默认值 0.65 rad/s）
         self.transition_back_dist = float(rospy.get_param('~transition_back_dist', 0.50))
         self.transition_turn_deg = float(rospy.get_param('~transition_turn_deg', -90.0))
         self.transition_back_speed = float(rospy.get_param('~transition_back_speed', 0.15))
+        self.transition_rotate_speed = float(
+            rospy.get_param('~transition_rotate_speed', STARTUP_ROTATE_MAX_SPEED))
         # 到点复核的时效门槛：TF 戳过期 / 里程计速度数据过期，都不许判到达
         self.nav_tf_max_age = float(rospy.get_param('~nav_tf_max_age', 0.30))
         self.nav_odom_max_age = float(rospy.get_param('~nav_odom_max_age', 0.20))
@@ -2365,9 +2371,9 @@ class navigation_demo():
                 return self._nav_fail_stop(
                     tag, None, '后退未到位（实际 %.3f m / 目标 %.3f m）' % (moved, back_m))
         if abs(turn_deg) > 1e-6:
-            rospy.loginfo('[转场] %s：再%s旋转 %.0f 度' % (
-                tag, '右' if turn_deg < 0 else '左', abs(turn_deg)))
-            if not self.rotate_exact(turn_deg):
+            rospy.loginfo('[转场] %s：再%s旋转 %.0f 度（最大 %.2f rad/s）' % (
+                tag, '右' if turn_deg < 0 else '左', abs(turn_deg), self.transition_rotate_speed))
+            if not self.rotate_exact(turn_deg, max_speed=self.transition_rotate_speed):
                 return self._nav_fail_stop(tag, None, '旋转未到位')
         return True
 
