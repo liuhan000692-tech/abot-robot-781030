@@ -135,6 +135,12 @@ STARTUP_MOVE_SPEED = 0.15    # 启动前进速度（m/s，车体系 +x 为向前
 # 旋转之后的后退距离：后退沿「旋转后的车头反方向」，目的是把题卡整体拉进画面
 STARTUP_BACK_DIST_M = 0.20   # 启动后退距离（米），可用 ~startup_back_dist 覆盖（填 0 即不后退）
 STARTUP_BACK_SPEED = 0.15    # 启动后退速度（m/s），可用 ~startup_back_speed 覆盖
+# 斜线合并：上面「前进 d1 → 原地转 90° → 后退 d2」三段要停车、转向、再起步（实测多花 2~3 s）。
+# 前进与后退在车体系里互相垂直，麦轮可横移，两段能合成一段斜向平移：
+#   车体系方向 = 前进 d1 + 后退 d2·(cos(rot+180), sin(rot+180))，
+# 终点位姿与三段式完全一致，顺序变成「斜线平移 → 原地旋转」。
+# 现场想退回三段式：~startup_diag_merge:=false（后退距离仍由 ~startup_back_dist 决定）。
+STARTUP_DIAG_MERGE = True
 # 走不满目标距离时的处置门限：只有「几乎没动」才终止整个流程；
 # 差几厘米继续旋转+识图（相机视野能覆盖），打滑 1~2 cm 不该让整局报废
 STARTUP_MOVE_MIN_M = 0.05
@@ -2510,8 +2516,13 @@ if __name__ == '__main__':
     navi.start_target_watchdog()
     do_vision = VISION_ONLY and not NAV_ONLY
     do_startup_rotate = STARTUP_ROTATE_BEFORE_VISION and do_vision
-    # 启动前进实际走过的位移（未执行时为 0），用于补偿 /initialpose
+    # 启动前进/后退实际走过的位移（未执行时为 0），用于补偿 /initialpose
     moved = 0.0
+    back_moved = 0.0
+    # 斜线合并时的 (车体系单位方向 x, 车体系单位方向 y, 总距离)；None 表示走原三段式
+    diag = None
+    # 斜线合并时「后退方向」在车体系里的单位矢量，用来把实际位移拆回后退分量
+    back_u = (1.0, 0.0)
     if do_vision:
         # ---- 任务启动闸门 ----
         # 先确认 /odom 真的有数据，再提示输入 1。原来只检查「订阅已建立」就打印
@@ -2554,6 +2565,7 @@ if __name__ == '__main__':
         # 后续 ROTATING 期望 BOOT 的校验不受影响。
         startup_move_dist = float(rospy.get_param('~startup_move_dist', STARTUP_MOVE_DIST_M))
         startup_move_speed = float(rospy.get_param('~startup_move_speed', STARTUP_MOVE_SPEED))
+        startup_back_dist = float(rospy.get_param('~startup_back_dist', STARTUP_BACK_DIST_M))
         rospy.loginfo('[启动前进] 目标 %.2f m，速度 %.2f m/s（参数 ~startup_move_dist / ~startup_move_speed）' % (
          startup_move_dist, startup_move_speed))
         odom_ok, odom_reason = navi.wait_odom_ready(timeout=10.0)
@@ -2561,15 +2573,47 @@ if __name__ == '__main__':
             rospy.logerr('[启动前进] /odom 不可用（%s），取消后续流程' % odom_reason)
             navi.log_odom_topics()
             sys.exit(1)
-        moved = navi.move_by_odom(startup_move_speed, 0.0, startup_move_dist, log_tag='启动前进')
-        if moved < STARTUP_MOVE_MIN_M:
-            # 只有「几乎没动」才终止：打滑 1~2 cm 就退出会让整局报废
-            rospy.logerr('[启动前进] 底盘几乎没有移动（实际 %.3f m < %.3f m），取消后续流程' % (
-             moved, STARTUP_MOVE_MIN_M))
-            sys.exit(1)
-        if moved < startup_move_dist - END_MOVE_TOL_M:
-            rospy.logwarn('[启动前进] 未走满目标距离（实际 %.3f / 目标 %.3f m），继续旋转与识图' % (
-             moved, startup_move_dist))
+        # 斜线合并：把「前进 d1」与「旋转后后退 d2」在车体系里合成一段斜向平移。
+        # 后退方向相对当前车头是 (STARTUP_ROTATE_ANGLE + 180) 度；两段垂直，
+        # 所以矢量相加后终点不变，只是把「停车→转向→起步」压成一次连续平移。
+        merge_diag = str(rospy.get_param('~startup_diag_merge', STARTUP_DIAG_MERGE)).lower() in (
+            'true', '1', 'yes', 'on')
+        if merge_diag and startup_back_dist > 1e-3 and abs(STARTUP_ROTATE_ANGLE) > 1e-6:
+            back_rad = math.radians(STARTUP_ROTATE_ANGLE + 180.0)
+            back_u = (math.cos(back_rad), math.sin(back_rad))
+            dx = startup_move_dist + startup_back_dist * back_u[0]
+            dy = startup_back_dist * back_u[1]
+            d_len = math.hypot(dx, dy)
+            if d_len > 1e-3:
+                diag = (dx / d_len, dy / d_len, d_len)
+                rospy.loginfo('[启动斜线] 合并「前进 %.2f m + 后退 %.2f m」为 %.3f m 斜向平移'
+                              '（车体系 x=%+.2f y=%+.2f），之后再做 %.0f 度原地旋转' % (
+                                  startup_move_dist, startup_back_dist, d_len,
+                                  diag[0], diag[1], STARTUP_ROTATE_ANGLE))
+        if diag is not None:
+            walk = navi.move_by_odom(startup_move_speed * diag[0], startup_move_speed * diag[1],
+                                     diag[2], log_tag='启动斜线')
+            # 拆回「前进分量 / 后退分量」：实际位移分别投影到前进方向与后退方向，
+            # 初始位姿补偿沿用 startup_map_pose 的原公式（旋转角正负都成立）
+            moved = walk * diag[0]
+            back_moved = walk * (diag[0] * back_u[0] + diag[1] * back_u[1])
+            if walk < STARTUP_MOVE_MIN_M:
+                rospy.logerr('[启动斜线] 底盘几乎没有移动（实际 %.3f m < %.3f m），取消后续流程' % (
+                 walk, STARTUP_MOVE_MIN_M))
+                sys.exit(1)
+            if walk < diag[2] - END_MOVE_TOL_M:
+                rospy.logwarn('[启动斜线] 未走满目标距离（实际 %.3f / 目标 %.3f m），继续旋转与识图' % (
+                 walk, diag[2]))
+        else:
+            moved = navi.move_by_odom(startup_move_speed, 0.0, startup_move_dist, log_tag='启动前进')
+            if moved < STARTUP_MOVE_MIN_M:
+                # 只有「几乎没动」才终止：打滑 1~2 cm 就退出会让整局报废
+                rospy.logerr('[启动前进] 底盘几乎没有移动（实际 %.3f m < %.3f m），取消后续流程' % (
+                 moved, STARTUP_MOVE_MIN_M))
+                sys.exit(1)
+            if moved < startup_move_dist - END_MOVE_TOL_M:
+                rospy.logwarn('[启动前进] 未走满目标距离（实际 %.3f / 目标 %.3f m），继续旋转与识图' % (
+                 moved, startup_move_dist))
     if do_startup_rotate:
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATING, expected=STARTUP_PHASE_BOOT):
             sys.exit(1)
@@ -2580,10 +2624,10 @@ if __name__ == '__main__':
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATED, expected=STARTUP_PHASE_ROTATING):
             sys.exit(1)
         rospy.loginfo('启动旋转完成且姿态稳定')
-    # 旋转后、识别前：再后退一段（默认 20 cm），把题卡整体拉进画面
-    back_moved = 0.0
+    # 旋转后、识别前：再后退一段（默认 20 cm），把题卡整体拉进画面。
+    # 斜线合并模式下这段已并进前面的斜向平移，back_moved 也已按后退分量记好，直接跳过。
     did_back = False
-    if do_vision:
+    if do_vision and diag is None:
         startup_back_dist = float(rospy.get_param('~startup_back_dist', STARTUP_BACK_DIST_M))
         if startup_back_dist > 1e-3:
             startup_back_speed = float(rospy.get_param(
@@ -2608,7 +2652,8 @@ if __name__ == '__main__':
                                (STARTUP_PHASE_ROTATED if do_startup_rotate else STARTUP_PHASE_BOOT))
         if not navi.set_startup_phase(STARTUP_PHASE_RECOGNIZING, expected=phase_before_vision):
             sys.exit(1)
-        rospy.loginfo('启动动作完成（前进 %.3f m / 后退 %.3f m），开始图像识别' % (moved, back_moved))
+        rospy.loginfo('启动动作完成（前进 %.3f m / 后退 %.3f m%s），开始图像识别' % (
+            moved, back_moved, '，斜线合并' if diag is not None else ''))
     vision_data = None
     if NAV_ONLY:
         print '[仅导航模式] 跳过视觉识别，仅执行到达固定点位'

@@ -1,6 +1,8 @@
 <launch>
   <arg name="sideways" default="false"/>
-  <!-- 启动流程：前进 -> 旋转 +90° -> 后退 -> 识别 -> 播报靶位 -> 三个点位打靶
+  <!-- 启动流程（startup_diag_merge=true，默认）：斜线平移（前进 + 后退合成）
+       -> 旋转 +90° -> 识别 -> 播报靶位 -> 三个点位打靶；
+       设 startup_diag_merge:=false 则回到「前进 -> 旋转 -> 后退」三段式。
        现场可直接用命令行覆盖，无需改文件：
        roslaunch robot_slam multi_goal.launch startup_move_dist:=0.40 startup_back_dist:=0.20 -->
   <arg name="startup_move_dist" default="0.30"/>
@@ -86,6 +88,13 @@
            与前进不是同一方向（差 90°），不能相互抵消。 -->
       <param name="startup_back_dist" value="$(arg startup_back_dist)"/>
       <param name="startup_back_speed" value="$(arg startup_back_speed)"/>
+
+      <!-- 斜线合并：把「前进 + 旋转后后退」合成一段斜向平移（麦轮横移），终点位姿与
+           三段式完全一致，只少一次停车与起步，实测省 2~3 s。
+           true  ：前进 0.30 + 后退 0.20 -> 0.36 m 斜线，然后原地转 90°；
+           false ：恢复「前进 -> 旋转 -> 后退」三段（现场若发现斜线打滑/跑偏就回退）。
+           合并时后退距离仍取 startup_back_dist，改成 0 即纯前进。 -->
+      <param name="startup_diag_merge" value="true"/>
 
       <!-- 炮串口：台架无炮调试用默认值（缺失只告警，进入无炮调试模式）；
            正式比赛加 shoot_require:=true，串口打不开直接退出，避免漏接炮口跑完整局 -->
