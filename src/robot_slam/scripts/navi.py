@@ -194,7 +194,12 @@ FIND_TARGET_DIST_M = 2.6
 # 2.6 m 处每 1 cm ≈ 2.35 px（AIM_PX_PER_RAD / FIND_TARGET_DIST_M）。
 FIND_RIGHT_BIAS_CM = -1.0
 FIND_AIM_OFFSET_PX = FIND_RIGHT_BIAS_CM / 100.0 / FIND_TARGET_DIST_M * AIM_PX_PER_RAD
-FIND_STEP_MAX_DEG = 1.0
+# 固定靶单次瞄准转向的角度上限：原 1.0 度太小 —— 37 px（≈3.5 度）的偏差被限成 1 度，
+# 而 _turn_by_odom 的到位容差 AIM_TURN_TOL_DEG=0.7，等于每脉冲只走 0.3 度就「到位」，
+# 于是 37px 的偏差要连打 5~6 个脉冲（实测 1797186462~470 共 6.5 s，还来回过冲）。
+# 改成 3.0 度后同一偏差一个脉冲即可收敛（底盘每脉冲实际约转命令的 1.4 倍，
+# 且起转有 0.3~0.5 s 死时间，脉冲越长越划算）。可用 ~find_step_max_deg 覆盖。
+FIND_STEP_MAX_DEG = 3.0
 FIND_TURN_RATE_HZ = 40.0
 AIM_CONFIRM_FRAMES = 2
 AIM_ROTATE_SPEED = 0.4
@@ -2510,6 +2515,9 @@ if __name__ == '__main__':
     SPEECH_END = rospy.get_param('~speech_end', SPEECH_END)
     SPEECH_WAIT_SEC = float(rospy.get_param('~speech_wait_sec', SPEECH_WAIT_SEC))
     TARGET_TIMEOUT_SEC = float(rospy.get_param('~target_timeout_sec', TARGET_TIMEOUT_SEC))
+    # 固定靶单次瞄准转向的角度上限（度）：现场按「一脉冲能否吃掉当前偏差」微调，
+    # 过冲就调小、来回试探次数多就调大（find_cb 在调用时读这个模块级变量）
+    FIND_STEP_MAX_DEG = float(rospy.get_param('~find_step_max_deg', FIND_STEP_MAX_DEG))
     goalListX = rospy.get_param('~goalListX', '2.0, 2.0,2.0')
     goalListY = rospy.get_param('~goalListY', '2.0, 4.0,2.0')
     goalListYaw = rospy.get_param('~goalListYaw', '0, 90.0,2.0')
