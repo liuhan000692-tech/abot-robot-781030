@@ -10,8 +10,8 @@
   <node name="multi_goal" pkg="robot_slam" type="navi.py" output="screen">
       <!-- 点位顺序：1/2/3 号射击点、收尾点、1→2 过渡点、2→3 过渡点、备用过渡点
            本次调整：三个射击点 x 后移 10 cm（1.2915→1.1915），
-                     过渡点 x 后移 15 cm（0.10→-0.05），y 未改 -->
-      <param name="goalListX" value=" 1.1915, 1.1915, 1.1915, 0.318, -0.05,-0.05,-0.05"/>
+                     过渡点 x 再后移 10 cm（0.10→-0.05→-0.15），y 未改 -->
+      <param name="goalListX" value=" 1.1915, 1.1915, 1.1915, 0.318, -0.15,-0.15,-0.15"/>
       <param name="goalListY" value="   -0.43529, -1.6544, -2.9508, -3.005, -1.0,-2.10,-1.0"/>
       <param name="goalListYaw" value=" 0.0,  0.0,  0.0,  0.0,   0.0,  0.0,0.0"/>
 
