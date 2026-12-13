@@ -50,7 +50,7 @@ except ImportError:
     tf2_ros = None
 from math import pi
 from std_msgs.msg import String
-from std_msgs.msg import String, Int32
+from std_msgs.msg import String, Int32, Bool
 from ar_track_alvar_msgs.msg import AlvarMarkers
 from ar_track_alvar_msgs.msg import AlvarMarker
 from geometry_msgs.msg import Twist
@@ -64,6 +64,11 @@ try:
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from circular_aim import CircularAimEstimator
+try:
+    from nav_guard import SettleChecker, tf_pose_age_ok, within_budget
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from nav_guard import SettleChecker, tf_pose_age_ok, within_budget
 
 id = 255
 flog0 = 255
@@ -426,6 +431,10 @@ class navigation_demo():
         self.corridor_arrive_xy = float(rospy.get_param('~corridor_arrive_xy', 0.06))
         self.corridor_arrive_yaw = float(rospy.get_param('~corridor_arrive_yaw', 0.12))
         self.nav_timeout = float(rospy.get_param('~nav_timeout_sec', 60.0))
+        # 到点复核的时效门槛：TF 戳过期 / 里程计速度数据过期，都不许判到达
+        self.nav_tf_max_age = float(rospy.get_param('~nav_tf_max_age', 0.30))
+        self.nav_odom_max_age = float(rospy.get_param('~nav_odom_max_age', 0.20))
+        self.nav_settle_hold = float(rospy.get_param('~nav_settle_hold', 0.20))
         # 一次转场失败即置位：之后任何航点都不再发送（停车保护，避免错误位置继续跑流程）
         self._nav_abort = False
         self.amcl_xy = None
@@ -433,6 +442,11 @@ class navigation_demo():
         self.amcl_rx_t = None          # 上一次收到 /amcl_pose 的墙钟时间
         self.odom_twist = (0.0, 0.0, 0.0)  # /odom 实际速度，供导航诊断日志
         self.odom_twist_t = None
+        # /odom_valid：odom_ekf 独立发布的里程计有效状态；None = 没有该话题（兼容旧部署）
+        self.odom_valid = None
+        self.odom_valid_rx_t = None
+        # 停稳确认：必须连续 nav_settle_hold 秒「数据新鲜 + 速度低于阈值」才算停稳
+        self._settle = SettleChecker(self.nav_settle_hold, 0.02, 0.05, self.nav_odom_max_age)
         # 到点复核走 map->base_link 的实时 TF，而不是缓存的 /amcl_pose：
         # AMCL 有 update_min_d(0.25 m)/update_min_a(0.2 rad) 节流，接近目标的小幅
         # 微调期间 /amcl_pose 可能停在几秒前，拿它复核会读到过期位姿。
@@ -478,6 +492,7 @@ class navigation_demo():
         self.wheel_odom_frames = 0       # /wheel_odom 收包计数（话题不存在时恒为 0）
         self.wheel_yaw = None            # /wheel_odom 航向，用于统计窗口内的实际变化
         self.odom_sub = rospy.Subscriber('/odom', Odometry, self._odom_cb)
+        self.odom_valid_sub = rospy.Subscriber('/odom_valid', Bool, self._odom_valid_cb)
         self.cmd_vel_sub = rospy.Subscriber('/cmd_vel', Twist, self._cmd_vel_cb, queue_size=20)
         self.wheel_odom_sub = rospy.Subscriber('/wheel_odom', Odometry, self._wheel_odom_cb)
         rospy.set_param('/startup_phase', self.startup_phase)
@@ -537,6 +552,15 @@ class navigation_demo():
             self.odom_twist = (msg.twist.twist.linear.x, msg.twist.twist.linear.y,
                                msg.twist.twist.angular.z)
             self.odom_twist_t = rospy.get_time()
+        return
+
+    def _odom_valid_cb(self, msg):
+        """odom_ekf 的里程计有效状态：断流时为 False，停稳判定与到点复核都不许当成功"""
+        with self._snap_lock:
+            self.odom_valid = bool(msg.data)
+            self.odom_valid_rx_t = rospy.get_time()
+        if not msg.data:
+            rospy.logwarn_throttle(2.0, '[里程计] /odom_valid=False：位姿输入断流，导航结果不可信')
         return
 
     def _cmd_vel_cb(self, msg):
@@ -1963,8 +1987,9 @@ class navigation_demo():
     def _map_pose(self, timeout=0.2):
         """实时查 map -> base_link 位姿：返回 (x, y, yaw, stamp_age) 或 None。
 
-        不用 /amcl_pose 缓存：AMCL 有 update_min_d/update_min_a 节流，接近目标的小幅
-        微调期间可能几秒不更新，缓存的位姿已经过期；TF 里的 odom->base_link 一直在动。
+        不用 /amcl_pose 缓存（AMCL 有 update_min_d/update_min_a 节流，微调期间不更新）；
+        同时要求 TF 戳年龄 <= nav_tf_max_age：拿到几秒前的旧 TF，即使坐标恰好接近目标，
+        也不能算到达。
         """
         if self.tf_buffer is None:
             return None
@@ -1974,13 +1999,17 @@ class navigation_demo():
                                                      rospy.Duration(timeout))
             except Exception:
                 continue
+            age = (rospy.Time.now() - tr.header.stamp).to_sec()
+            if not tf_pose_age_ok(age, self.nav_tf_max_age):
+                rospy.logwarn_throttle(2.0, '[定位复核] map->%s 的 TF 已过期 %.2f s（上限 %.2f s）：'
+                                            '本次不参与判断' % (base, age, self.nav_tf_max_age))
+                return None
             t = tr.transform.translation
             q = tr.transform.rotation
             try:
                 yaw = transformations.euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
             except Exception:
                 yaw = 0.0
-            age = (rospy.Time.now() - tr.header.stamp).to_sec()
             return (t.x, t.y, yaw, age)
         return None
 
@@ -2001,19 +2030,31 @@ class navigation_demo():
             return '，map->base_link 位姿不可用，未复核到位误差'
         return '，实测误差 距离 %.3f m / 航向 %.3f rad（位姿 %.2f s 前）' % (err[0], err[1], err[2])
 
-    def _wait_settled(self, max_wait=1.2, v_tol=0.02, w_tol=0.05):
-        """等车真正停稳再复核：move_base 报成功后底盘还有减速残余。
+    def _wait_settled(self, deadline):
+        """等车真正停稳：连续 nav_settle_hold 秒「里程计新鲜 + 速度低于阈值」，且不超航点截止时间。
 
-        只看 /odom 的实际速度；/odom 一直没数据时按时间兜底等 0.4 s，
-        但明确返回 False，让调用方知道「停稳未确认」，不要假称已稳。
+        数据断流、header.stamp 不推进、/odom_valid=False、任何一次速度超限，都会把
+        连续计时清零重新攒——不允许「一帧零速」冒充停稳，更不允许停稳没确认就返回成功。
         """
-        t_end = rospy.get_time() + max_wait
-        while rospy.get_time() < t_end and not rospy.is_shutdown():
-            tx, ty, tw = self.odom_twist
-            if self.odom_twist_t is None:
-                rospy.sleep(0.4)
+        self._settle.reset()
+        while not rospy.is_shutdown():
+            now = rospy.get_time()
+            if not within_budget(deadline, now):
+                rospy.logwarn('[停稳] 航点预算已用尽，仍未确认停稳：%s' % self._settle.last_reason)
                 return False
-            if abs(tx) <= v_tol and abs(ty) <= v_tol and abs(tw) <= w_tol:
+            with self._snap_lock:
+                twist = self.odom_twist
+                twist_t = self.odom_twist_t
+                advances = self.odom_stamp_advances
+                valid = self.odom_valid
+                valid_t = self.odom_valid_rx_t
+            if valid is not None and valid_t is not None and now - valid_t > 1.0:
+                # 状态话题本身停更：不能拿几秒前的 True 当「现在有效」
+                valid = False
+            if self._settle.update(now, twist, twist_t, valid, advances):
+                rospy.loginfo('[停稳] %s（vx=%.3f vy=%.3f wz=%.3f，里程计 %.2f s 前）' % (
+                    self._settle.last_reason, twist[0], twist[1], twist[2],
+                    (now - twist_t) if twist_t is not None else -1.0))
                 return True
             rospy.sleep(0.05)
         return False
@@ -2091,7 +2132,7 @@ class navigation_demo():
         max_attempts = 2 if strict else 1
         for attempt in range(1, max_attempts + 1):
             remain = deadline - rospy.get_time()
-            if remain <= 0.5:
+            if not within_budget(deadline, rospy.get_time(), 0.5):
                 return self._nav_fail_stop(tag, p, '航点时间预算 %.1f s 已耗尽' % budget)
             if attempt > 1:
                 rospy.logwarn('[转场] %s 第 %d 次重发目标 %s（剩余预算 %.1f s）' % (
@@ -2100,22 +2141,29 @@ class navigation_demo():
                 return self._nav_fail_stop(tag, p)
             if not strict:
                 return True
-            settled = self._wait_settled()
+            # 停稳未确认直接终止：车还在动就切下一段，等于斜切挡板
+            if not self._wait_settled(deadline):
+                return self._nav_fail_stop(tag, p, '未确认停稳（%s）' % self._settle.last_reason)
+            if not within_budget(deadline, rospy.get_time()):
+                return self._nav_fail_stop(tag, p, '停稳确认后航点预算已耗尽')
             err = self._arrive_error(p)
             if err is None:
-                return self._nav_fail_stop(tag, p, 'map->base_link 定位不可用，无法复核到点')
+                return self._nav_fail_stop(
+                    tag, p, 'map->base_link 定位过期或不可用（上限 %.2f s），无法复核到点' % self.nav_tf_max_age)
             if err[0] <= self.corridor_arrive_xy and err[1] <= self.corridor_arrive_yaw:
+                # 复核本身也要时间：查完已经越界就不能再判成功
+                if not within_budget(deadline, rospy.get_time()):
+                    return self._nav_fail_stop(tag, p, '复核通过时已超出航点预算')
                 rospy.loginfo('[转场] %s 到位确认：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f，'
-                              '位姿 %.2f s 前，停稳=%s）' % (
+                              '位姿 %.2f s 前，剩余预算 %.1f s）' % (
                                   tag, err[0], err[1], self.corridor_arrive_xy,
                                   self.corridor_arrive_yaw, err[2],
-                                  '是' if settled else '未确认'))
+                                  max(0.0, deadline - rospy.get_time())))
                 return True
             rospy.logwarn('[转场] %s 到位复核未通过：距离 %.3f m / 航向 %.3f rad（阈值 %.3f / %.3f，'
-                          '位姿 %.2f s 前，停稳=%s）' % (
+                          '位姿 %.2f s 前）' % (
                               tag, err[0], err[1], self.corridor_arrive_xy,
-                              self.corridor_arrive_yaw, err[2],
-                              '是' if settled else '未确认'))
+                              self.corridor_arrive_yaw, err[2]))
         return self._nav_fail_stop(tag, p, '到点精度复核未通过')
 
     def _goto_channel(self, x, y, yaw, tag):
@@ -2159,17 +2207,41 @@ class navigation_demo():
             if now - last_diag >= 0.5:
                 self._nav_diag(p, deadline)
                 last_diag = now
+                # 里程计断流时主动停车：不能等 move_base 自己报错，更不能让 DWA 拿着
+                # 旧 odom 继续推算轨迹
+                with self._snap_lock:
+                    valid = self.odom_valid
+                    valid_t = self.odom_valid_rx_t
+                if valid is False and valid_t is not None and now - valid_t < 1.0:
+                    rospy.logerr('[导航系统] /odom_valid=False（里程计断流），主动取消目标 %s 并停车' % p)
+                    self.move_base.cancel_goal()
+                    self.move_base.wait_for_result(rospy.Duration(1.0))
+                    self._stop_base()
+                    return False
         cost = rospy.get_time() - t0
         state = self.move_base.get_state()
         reason = self.move_base.get_goal_status_text()
         if not result:
-            # 先取消再确认：cancel_goal 不阻塞，等最多 2 s 让 action 状态落到 PREEMPTED/ABORTED
+            # 取消前后各取一次 state/reason：cancel_goal 不阻塞，必须确认真的落到了
+            # PREEMPTED/ABORTED，否则残留目标会继续驱动底盘
+            state_before = self.move_base.get_state()
+            reason_before = self.move_base.get_goal_status_text()
             self.move_base.cancel_goal()
-            self.move_base.wait_for_result(rospy.Duration(2.0))
+            acked = self.move_base.wait_for_result(rospy.Duration(2.0))
             state = self.move_base.get_state()
-            rospy.logwarn('[导航系统] 导航超时：目标 %s 等待 %.1f s 未结束，已取消目标'
-                          '（取消后 state=%s，reason=%s）' % (
-                              p, timeout, self._status_name(state), reason))
+            reason = self.move_base.get_goal_status_text()
+            if state in (GoalStatus.PENDING, GoalStatus.ACTIVE, GoalStatus.PREEMPTING):
+                rospy.logerr('[导航系统] 取消未被确认（state=%s），重发 cancel_all_goals 并补停' % (
+                    self._status_name(state)))
+                self.cancel()
+                rospy.sleep(0.2)
+                state = self.move_base.get_state()
+                reason = self.move_base.get_goal_status_text()
+            self._stop_base()
+            rospy.logwarn('[导航系统] 导航超时：目标 %s 等待 %.1f s 未结束；取消前 state=%s（%s）；'
+                          '取消后 wait=%s state=%s（%s）' % (
+                              p, timeout, self._status_name(state_before), reason_before,
+                              acked, self._status_name(state), reason))
             return False
         if state == GoalStatus.SUCCEEDED:
             rospy.loginfo('成功到达目标点 %s（耗时 %.2f s%s）' % (p, cost, self._arrive_desc(p)))

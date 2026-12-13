@@ -28,10 +28,17 @@
       <param name="corridor_23_x" value="0.24"/>
       <!-- 通道单航点等待上限：超时即取消目标、停车并终止后续转场（不再发送下一航点） -->
       <param name="corridor_timeout_sec" value="15.0"/>
-      <!-- 通道航点到点复核：move_base 报成功后，再用 /amcl_pose 复核实际误差；
+      <!-- 通道航点到点复核：move_base 报成功后，用 map->base_link 实时 TF 复核实际误差；
            超差重发该点，重发用尽仍超差按失败处理（取消目标 + 停车 + 终止后续） -->
       <param name="corridor_arrive_xy" value="0.06"/>
       <param name="corridor_arrive_yaw" value="0.12"/>
+
+      <!-- 到点复核的时效门槛：TF 戳超过 nav_tf_max_age 视为定位过期，不许判到达；
+           /odom 速度数据超过 nav_odom_max_age 视为断开，不许当「已停稳」。
+           nav_settle_hold：必须连续保持低速这么久才算停稳，防止一帧零速冒充停稳 -->
+      <param name="nav_tf_max_age" value="0.30"/>
+      <param name="nav_odom_max_age" value="0.20"/>
+      <param name="nav_settle_hold" value="0.20"/>
 
       <!-- 初始位姿：必须与机器人实际摆放位置一致，否则 move_base 找不到可通行路径 -->
       <param name="use_initial_pose" value="true"/>
