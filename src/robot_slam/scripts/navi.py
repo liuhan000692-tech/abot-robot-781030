@@ -95,6 +95,14 @@ TIMEOUT = 20.0
 # 单靶超时兜底（秒）：任何一靶卡住都要在裁判「20 s 无状态变化」红线之前主动放弃，
 # 否则一旦被判停，后续到达分、打靶分、终点分全部归零；主动放弃只丢当前这一靶。
 TARGET_TIMEOUT_SEC = 16.0
+# 卡死判定（goto 内）：move_base 迟迟不判到达、位置误差也长时间不再收小时主动放弃本段。
+# 实测卡死形态：车停在距目标 9 cm 处（> xy_goal_tolerance 0.04），DWA 只输出
+# wz=±0.2 原地来回摆，底盘实际几乎不动，move_base 一直 ACTIVE，白等满 60 s 预算。
+# 10 s 内误差收小不到 2 cm 就认定卡死；误差已经小于 6 cm 时不算卡死，
+# 那是正常的「最后几厘米 + 摆正航向」阶段，交给航点预算兜底。
+NAV_STALL_SEC = 10.0
+NAV_STALL_PROGRESS_M = 0.02
+NAV_STALL_MIN_DIST = 0.06
 start_case0 = None
 start_case1 = None
 start_case2 = None
@@ -1555,10 +1563,12 @@ class navigation_demo():
                 return
             wall_x12 = goals[4][0]
             wall_yaw12 = goals[4][2]
-            if not self._goto_checked([wall_x12, goals[0][1], wall_yaw12],
+            # 通道两段走 _goto_channel：单段只给 corridor_timeout_sec（15 s）预算，
+            # 到点再用 TF 复核精度。原来走 60 s 预算，实测卡死时会白等满 60 s 才放弃。
+            if not self._goto_channel(wall_x12, goals[0][1], wall_yaw12,
                                       '贴墙通道（1→2 第一段）'):
                 return
-            if not self._goto_checked([wall_x12, goals[1][1], wall_yaw12],
+            if not self._goto_channel(wall_x12, goals[1][1], wall_yaw12,
                                       '沿墙平移（1→2 第二段）'):
                 return
             if not self._goto_checked(goals[1], '第二靶点 goals[1]'):
@@ -1607,10 +1617,11 @@ class navigation_demo():
                 return
             wall_x23 = goals[5][0]
             wall_yaw23 = goals[5][2]
-            if not self._goto_checked([wall_x23, goals[1][1], wall_yaw23],
+            # 同第一靶：通道段用 corridor_timeout_sec 预算 + 到点精度复核
+            if not self._goto_channel(wall_x23, goals[1][1], wall_yaw23,
                                       '贴墙通道（2→3 第一段）'):
                 return
-            if not self._goto_checked([wall_x23, goals[2][1], wall_yaw23],
+            if not self._goto_channel(wall_x23, goals[2][1], wall_yaw23,
                                       '沿墙平移（2→3 第二段）'):
                 return
             if not self._goto_checked(goals[2], '第三靶点 goals[2]'):
@@ -2163,12 +2174,16 @@ class navigation_demo():
         return False
 
     def _nav_diag(self, p, deadline):
-        """导航实时诊断（约 2 Hz）：目标/当前位置/误差/指令速度/实际速度/定位年龄/剩余时间"""
+        """导航实时诊断（约 2 Hz）：目标/当前位置/误差/指令速度/实际速度/定位年龄/剩余时间
+
+        返回当前到目标的位置误差（米），定位不可用时返回 None：调用方用它做卡死判定。
+        """
         pose = self._map_pose(timeout=0.05)
         # AMCL 消息年龄单独给出：它和 TF 年龄差得多，说明 AMCL 因 update_min_d/
         # update_min_a 节流没更新，此时只能信 TF，不能拿 /amcl_pose 复核
         amcl_age = -1.0 if self.amcl_rx_t is None else max(0.0, rospy.get_time() - self.amcl_rx_t)
         amcl_txt = 'AMCL=-' if amcl_age < 0 else 'AMCL=%.2f s' % amcl_age
+        dist = None
         if pose is None:
             cur_txt = '当前 定位不可用'
             err_txt = '误差 -'
@@ -2217,7 +2232,7 @@ class navigation_demo():
                     rospy.logwarn_throttle(2.0,
                         '[CMD诊断] 速度指令最大间隔 %.3f s 超过底盘 cmd_last_time=250 ms，'
                         '底盘会中途自动停车，需降低 DWA 计算负载或排查控制循环丢拍' % max_dt)
-        return
+        return dist
 
     def _nav_fail_stop(self, tag, p=None, reason=None):
         """导航失败保护：取消目标 → 停车 → 置中止标志。
@@ -2385,6 +2400,10 @@ class navigation_demo():
         # 「车在哪、误差多大、指令速度和实际速度各是多少、定位数据多旧」
         result = False
         last_diag = 0.0
+        # 卡死判定：记录「历史最小位置误差」及其时刻，长时间不再收小就主动放弃本段
+        best_dist = None
+        best_t = rospy.get_time()
+        stalled = False
         while not rospy.is_shutdown():
             remain = deadline - rospy.get_time()
             if remain <= 0.0:
@@ -2395,8 +2414,15 @@ class navigation_demo():
                 break
             now = rospy.get_time()
             if now - last_diag >= 0.5:
-                self._nav_diag(p, deadline)
+                dist = self._nav_diag(p, deadline)
                 last_diag = now
+                if dist is not None:
+                    if best_dist is None or dist < best_dist - NAV_STALL_PROGRESS_M:
+                        best_dist = dist
+                        best_t = now
+                    elif dist > NAV_STALL_MIN_DIST and now - best_t >= NAV_STALL_SEC:
+                        stalled = True
+                        break
                 # 里程计断流时主动停车：不能等 move_base 自己报错，更不能让 DWA 拿着
                 # 旧 odom 继续推算轨迹
                 odom_ok, odom_reason = self._odom_health(now)
@@ -2410,6 +2436,10 @@ class navigation_demo():
         state = self.move_base.get_state()
         reason = self.move_base.get_goal_status_text()
         if not result:
+            if stalled:
+                rospy.logerr('[导航系统] 判定卡死：目标 %s 位置误差已 %.1f s 没有收小（停在 %.3f m，'
+                             '阈值 %.3f m），不再等满 %.1f s 预算，主动取消并结束本段' % (
+                                 p, NAV_STALL_SEC, best_dist, NAV_STALL_PROGRESS_M, timeout))
             # 取消前后各取一次 state/reason：cancel_goal 不阻塞，必须确认真的落到了
             # PREEMPTED/ABORTED，否则残留目标会继续驱动底盘
             state_before = self.move_base.get_state()
@@ -2426,9 +2456,10 @@ class navigation_demo():
                 state = self.move_base.get_state()
                 reason = self.move_base.get_goal_status_text()
             self._stop_base()
-            rospy.logwarn('[导航系统] 导航超时：目标 %s 等待 %.1f s 未结束；取消前 state=%s（%s）；'
+            why = ('卡死（%.1f s 无进展）' % NAV_STALL_SEC) if stalled else ('等待 %.1f s 未结束' % timeout)
+            rospy.logwarn('[导航系统] 放弃目标 %s：%s；取消前 state=%s（%s）；'
                           '取消后 wait=%s state=%s（%s）' % (
-                              p, timeout, self._status_name(state_before), reason_before,
+                              p, why, self._status_name(state_before), reason_before,
                               acked, self._status_name(state), reason))
             return False
         if state == GoalStatus.SUCCEEDED:
