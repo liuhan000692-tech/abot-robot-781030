@@ -1382,8 +1382,8 @@ class navigation_demo():
                 aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
                 rospy.sleep(0.15)
                 self._fire('上膛', FIRE_CMD_RELOAD)
-            self.goto(goals[4])
-            self.goto(goals[1])
+            self._goto_checked(goals[4], '第一靶后过渡点 goals[4]')
+            self._goto_checked(goals[1], '第二靶点 goals[1]')
             rospy.sleep(1)
             case = 1
             start_case1 = rospy.get_time()
@@ -1416,8 +1416,8 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-            self.goto(goals[5])
-            self.goto(goals[2])
+            self._goto_checked(goals[5], '第二靶后过渡点 goals[5]')
+            self._goto_checked(goals[2], '第三靶点 goals[2]')
             rospy.sleep(AR1_POST_NAV_DELAY_SEC)
         except Exception as exc:
             rospy.logerr('[第二靶] 开炮/转场异常：%s' % exc)
@@ -1849,6 +1849,18 @@ class navigation_demo():
         rospy.sleep(0.3)
         rospy.loginfo('[底盘] 旋转完成，已停车')
         return True
+
+    def _goto_checked(self, p, tag):
+        """转场导航：失败立即停车并记录，避免在错误位置继续后续瞄准/开炮。
+
+        流程仍会往下走（单靶超时兜底接管后续），但日志能定位是哪个点过不去。
+        """
+        if self.goto(p):
+            return True
+        self._stop_base()
+        rospy.logerr('[转场] %s 未到达（%s），已停车：检查该点与静态地图围挡的间隙、'
+                     'AMCL 定位偏差与代价地图残留' % (tag, p))
+        return False
 
     def goto(self, p):
         rospy.loginfo('[导航系统] 正在前往 %s 点' % p)
