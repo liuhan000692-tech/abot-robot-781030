@@ -449,8 +449,10 @@ class navigation_demo():
         self.corridor_arrive_yaw = float(rospy.get_param('~corridor_arrive_yaw', 0.12))
         self.nav_timeout = float(rospy.get_param('~nav_timeout_sec', 60.0))
         # 射击完成后、开始导航前的离靶动作：直退距离、原地旋转角（负数为顺时针）、
-        # 后退速度、原地旋转最大角速度（与启动旋转共用默认值 0.65 rad/s）
-        self.transition_back_dist = float(rospy.get_param('~transition_back_dist', 0.50))
+        # 后退速度、原地旋转最大角速度（与启动旋转共用默认值 0.65 rad/s）。
+        # 后退 0.80 m（原 0.50）：退到 x≈0.29，距贴墙通道的 x=0.15 只剩 0.14 m 横移，
+        # 通道口那段横向收敛距离更短，DWA 更不容易在最后一截反复横调卡住。
+        self.transition_back_dist = float(rospy.get_param('~transition_back_dist', 0.80))
         self.transition_turn_deg = float(rospy.get_param('~transition_turn_deg', -90.0))
         self.transition_back_speed = float(rospy.get_param('~transition_back_speed', 0.15))
         self.transition_rotate_speed = float(
@@ -1560,7 +1562,8 @@ class navigation_demo():
                 aim_event(STAGE_TARGET1_ALIGN, 'SHOOT', self._shoot_fields + (('hits', AIM_CONFIRM_FRAMES),))
                 rospy.sleep(0.15)
                 self._fire('上膛', FIRE_CMD_RELOAD)
-            # 第一次射击任务完成：先后退 50 cm、再右转 90 度（车头转为朝 -Y），然后才开始导航
+            # 第一次射击任务完成：先后退 80 cm（参数 ~transition_back_dist）、再右转 90 度
+            # （车头转为朝 -Y），然后才开始导航
             if not self._transition_back_off('第一靶后'):
                 return
             # 过渡点转场（还原 goalList 的贴墙折线）：先直退到贴墙通道，
@@ -1617,7 +1620,7 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-            # 第二次射击任务完成：同样先后退 50 cm、再右转 90 度，然后才开始导航
+            # 第二次射击任务完成：同样先后退 80 cm、再右转 90 度，然后才开始导航
             if not self._transition_back_off('第二靶后'):
                 return
             # 同第一靶：直退 → 沿墙平移 → 直进第三靶；失败即停车终止
