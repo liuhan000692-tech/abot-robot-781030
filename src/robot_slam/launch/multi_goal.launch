@@ -79,8 +79,11 @@
            后退 0.80 m（原 0.50）-> 原地右转 90°，最大角速度 0.65 rad/s。
            退得远一点，是为了退到 x≈0.29，配合通道航点 x=0.19 只剩约 0.10 m 横移，
            DWA 在最后几厘米反复横调的概率更低（原 0.50 退到 x≈0.59，横移约 0.40 m）。
-           代价是每靶多 2 s 后退时间；要改回 0.5 就命令行 transition_back_dist:=0.5。 -->
+           代价是每靶多 2 s 后退时间；要改回 0.5 就命令行 transition_back_dist:=0.5。
+           第二靶单独用 transition_back_dist_2 = 0.88 m（比第一靶多退 8 cm，
+           2->3 通道的横向收敛更短）；命令行可单独覆盖其中一个。 -->
       <param name="transition_back_dist" value="0.80"/>
+      <param name="transition_back_dist_2" value="0.88"/>
       <param name="transition_back_speed" value="0.15"/>
       <param name="transition_rotate_speed" value="0.65"/>
 

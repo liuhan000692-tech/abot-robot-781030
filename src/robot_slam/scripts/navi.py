@@ -555,6 +555,9 @@ class navigation_demo():
         # 后退 0.80 m（原 0.50）：退到 x≈0.29，距贴墙通道的 x=0.15 只剩 0.14 m 横移，
         # 通道口那段横向收敛距离更短，DWA 更不容易在最后一截反复横调卡住。
         self.transition_back_dist = float(rospy.get_param('~transition_back_dist', 0.80))
+        # 第二靶后的离靶后退距离：比第一靶再远 8 cm（0.80 -> 0.88），退得更贴近贴墙
+        # 通道出发点，2->3 那段横向收敛距离更短。第一靶仍用 ~transition_back_dist。
+        self.transition_back_dist_2 = float(rospy.get_param('~transition_back_dist_2', 0.88))
         self.transition_turn_deg = float(rospy.get_param('~transition_turn_deg', -90.0))
         self.transition_back_speed = float(rospy.get_param('~transition_back_speed', 0.15))
         self.transition_rotate_speed = float(
@@ -1722,8 +1725,9 @@ class navigation_demo():
                 rospy.sleep(AR1_RELOAD_DELAY_SEC)
                 self._fire('上膛', FIRE_CMD_RELOAD)
             rospy.sleep(AR1_TRANSITION_DELAY_SEC)
-            # 第二次射击任务完成：同样先后退 80 cm、再右转 90 度，然后才开始导航
-            if not self._transition_back_off('第二靶后'):
+            # 第二次射击任务完成：先后退 88 cm（参数 ~transition_back_dist_2，
+            # 比第一靶的 0.80 m 多 8 cm）、再右转 90 度，然后才开始导航
+            if not self._transition_back_off('第二靶后', self.transition_back_dist_2):
                 return
             # 同第一靶：直退 → 沿墙平移 → 直进第三靶；失败即停车终止
             # 过渡点 x 与朝向同样取 goals[5]（x=goals[5][0]、yaw=goals[5][2]）
@@ -2497,13 +2501,16 @@ class navigation_demo():
             rospy.logerr('[sideways] %r', exc)
             return self._nav_fail_stop(tag, goal, 'sideways exception')
 
-    def _transition_back_off(self, tag):
+    def _transition_back_off(self, tag, back_m=None):
         """射击完成后、开始导航前的离靶动作：先直线后退，再原地旋转到指定角度。
 
         后退用 /odom 实际位移闭环，旋转用 /odom 航向闭环，两步都必须确认到位；
         任一步失败立即停车并置 _nav_abort，不再继续后续转场。
+
+        back_m 为空时用 ~transition_back_dist（第一靶）；第二靶显式传入更远的
+        ~transition_back_dist_2，两靶退的距离可以分别调。
         """
-        back_m = abs(float(self.transition_back_dist))
+        back_m = abs(float(self.transition_back_dist if back_m is None else back_m))
         turn_deg = float(self.transition_turn_deg)
         if back_m > 1e-3:
             rospy.loginfo('[转场] %s：先直线后退 %.2f m（速度 %.2f m/s）' % (
