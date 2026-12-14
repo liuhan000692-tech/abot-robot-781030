@@ -45,9 +45,13 @@
       <!-- 通道单航点等待上限：超时即取消目标、停车并终止后续转场（不再发送下一航点） -->
       <param name="corridor_timeout_sec" value="15.0"/>
       <!-- 通道航点到点复核：move_base 报成功后，用 map->base_link 实时 TF 复核实际误差；
-           超差重发该点，重发用尽仍超差按失败处理（取消目标 + 停车 + 终止后续） -->
-      <param name="corridor_arrive_xy" value="0.06"/>
-      <param name="corridor_arrive_yaw" value="0.12"/>
+           超差重发该点，重发用尽仍超差按失败处理（取消目标 + 停车 + 终止后续）。
+           两个阈值必须略宽于 DWA 的 xy_goal_tolerance(0.10) / yaw_goal_tolerance(0.15)：
+           DWA 一旦在 0.10 就报成功，复核却要求 0.06 的话必然不过，会白白重发一次
+           然后判失败，通道段直接死掉。取 0.12/0.18 后仍有 3 cm 防撞余量
+           （通道净空 0.15 m）。这两个值同时是通道点「近距离软到达」的收紧阈值。 -->
+      <param name="corridor_arrive_xy" value="0.12"/>
+      <param name="corridor_arrive_yaw" value="0.18"/>
 
       <!-- 到点复核的时效门槛：TF 戳超过 nav_tf_max_age 视为定位过期，不许判到达；
            /odom 速度数据超过 nav_odom_max_age 视为断开，不许当「已停稳」。

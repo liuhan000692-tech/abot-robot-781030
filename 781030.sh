@@ -13,6 +13,7 @@ gnome-terminal --window -e 'bash -c "roscore; exec bash"' \
 --tab -e 'bash -c "sleep 4;  source ~/781030/devel/setup.bash; roslaunch abot_bringup robot_with_imu.launch; exec bash"' \
 --tab -e 'bash -c "sleep 10; source ~/781030/devel/setup.bash; roslaunch robot_slam navigation.launch sideways:=false; exec bash"' \
 --tab -e 'bash -c "sleep 13; source ~/781030/devel/setup.bash; roslaunch track_tag usb_cam_with_calibration.launch; exec bash"' \
+--tab -e 'bash -c "sleep 14; source ~/781030/devel/setup.bash; rosrun abot_vlm identify_service.py _auto_once:=false _voice_enable:=false; exec bash"' \
 --tab -e 'bash -c "sleep 16; source ~/781030/devel/setup.bash; roslaunch track_tag ar_track_camera.launch; exec bash"' \
 --tab -e 'bash -c "sleep 19; source ~/781030/devel/setup.bash; roslaunch find_object_2d find_object_2d.launch; exec bash"' \
 --tab -e 'bash -c "sleep 22; source ~/781030/devel/setup.bash; roslaunch robot_voice tts_subscribe.launch; exec bash"' \

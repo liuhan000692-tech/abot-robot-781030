@@ -8,25 +8,32 @@ DWAPlannerROS:
   min_vel_y: -0.28
 
   max_vel_trans: 0.4 
-  # 低速微调能力：原来 0.2 m/s 下界意味着最慢也要 20 cm/s，±4 cm 的到位误差根本
-  # 没有可用速度档，接近目标只能反复「冲过头-再回来」；降到 0.05 m/s 才允许慢速收尾
-  min_vel_trans: 0.05
+  # 大静摩擦底盘：下限太低会「指令发了、轮子不转」，DWA 每周期都以为没动、
+  # 反复重发小速度，末端就耗到卡死。取 0.12 m/s 保证能顶开静摩擦。
+  # 注意：这会让末端横移变粗（一周期 0.1 s 走 1.2 cm），精度由软到达兜底补。
+  # 现场请先用 rostopic pub /cmd_vel 逐档试出真实起步死区，再按实测值上下微调。
+  min_vel_trans: 0.12
 
 
   max_vel_theta: 1.8 
-  # 原 1.2 rad/s（≈69°/s）转得太糙，贴墙微调时一转过冲；0.20 rad/s（≈11°/s）才能小步修正
-  min_vel_theta: 0.20
+  # 同上：0.20 rad/s 低于这辆车的转动死区，实测指令只跑到 40%~50%；
+  # 取 0.5 rad/s 才转得动，免得在死区附近空耗。
+  min_vel_theta: 0.5
   
   acc_lim_x: 2.5 
   acc_lim_theta: 3.0
   acc_lim_y: 2.5 
 
-  # 4 cm：窄通道转场要求更严的到位精度，防止没进通道就提前判到达、斜切挡板端头。
-  # DWA 的 tolerance 在 initialize 时读一次、没有 dynamic_reconfigure，运行时改参数不生效，
-  # 所以只能全局收紧；navi.py 通道段再用 /amcl_pose 复核（~corridor_arrive_xy），双重确认。
-  xy_goal_tolerance: 0.04
-  yaw_goal_tolerance: 0.10
-  latch_xy_goal_tolerance: false
+  # 到位容差与大静摩擦底盘的折中：
+  #   0.10 m —— 通道净空 0.31（中心线到障碍）− 0.16（车身半宽）= 0.15 m，
+  #             留 5 cm 防撞余量，再紧就会末端反复微调卡死；再松就可能蹭板。
+  #   0.10 是 DWA 判「到了」的阈值，navi.py 通道段还会用更宽的
+  #   corridor_arrive_xy(0.12) 复核（略宽于它，才不会复核死循环）。
+  # latch=true：位置一进圈就锁定，之后只修朝向，绕开末端反复微调。
+  # DWA 的 tolerance 在 initialize 时读一次、没有 dynamic_reconfigure，运行时改参数不生效。
+  xy_goal_tolerance: 0.10
+  yaw_goal_tolerance: 0.15
+  latch_xy_goal_tolerance: true
 
 # Forward Simulation Parameters
   # 1.0 s（原 1.5）：窄通道里预测越远越容易被挡板端头「吓住」而改道，

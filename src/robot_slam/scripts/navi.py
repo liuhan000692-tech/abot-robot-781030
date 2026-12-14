@@ -103,6 +103,17 @@ TARGET_TIMEOUT_SEC = 16.0
 NAV_STALL_SEC = 10.0
 NAV_STALL_PROGRESS_M = 0.02
 NAV_STALL_MIN_DIST = 0.06
+# 近距离软到达：DWA 容差是 0.10/0.15，但大静摩擦底盘在末端可能收不进去，
+# move_base 会一直 ACTIVE 不返回，最后被 NAV_STALL_SEC 判失败。
+# 误差已进软容差且车实际停稳 SOFT_ARRIVE_SETTLE 秒，就主动认到达、直接进后续流程。
+# 普通打靶点/终点用 0.18/0.20；通道点（strict=True）改用 corridor_arrive_xy/yaw
+# 收紧，绝不用 0.18 m 放行通道——通道净空只有 0.15 m。
+SOFT_ARRIVE_XY = 0.18
+SOFT_ARRIVE_YAW = 0.20
+SOFT_ARRIVE_SETTLE = 2.5
+# 「已停住」判据：/odom 三轴速度同时低于阈值，且数据新鲜
+SOFT_STOP_VX = 0.02
+SOFT_STOP_WZ = 0.05
 start_case0 = None
 start_case1 = None
 start_case2 = None
@@ -113,6 +124,14 @@ VLM_PYTHON = os.environ.get('VLM_PYTHON', 'python3')
 VLM_MODEL = os.environ.get('ARK_MODEL', '')
 VLM_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'abot_vlm', 'scripts', 'identify_service.py')
 VLM_RESULT_FILE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'abot_vlm', 'temp', 'identify_result.json'))
+# 常驻识别节点（identify_service.py）提供的同步服务，只此一个名字，不注册别名
+VLM_SERVICE = 'scene_detection'
+VLM_SERVICE_WAIT = 1.5
+# 与 identify_service.py 的 SRV_TAG_* 一一对应：
+#   NOCALL|    常驻节点没有真正调用模型（无图 / 帧过期 / 写图失败），回退 --once 不会重烧模型；
+#   MODELCALL| 已经调过模型但失败，禁止再跑一次。
+VLM_TAG_NOCALL = 'NOCALL|'
+VLM_TAG_MODEL = 'MODELCALL|'
 NAV_ONLY = False
 AUTO_FLOW = True
 # 识别失败兜底编号：没识别到目标时用这两个固定编号继续整局。
@@ -384,8 +403,70 @@ def aim_next(stage, note, marker_ids=None):
     return
 
 
+def _vision_via_service():
+    """常驻识别节点在线时，同步向 /scene_detection 要一次识别结果。
+
+    返回 (结果 dict 或 None, 是否允许回退 --once)。
+    只有「服务没上线、ROS 通信异常、节点明确表示没调模型（NOCALL|）」才允许回退；
+    节点已经调过模型但失败（MODELCALL|）时不允许回退，避免一次识别烧两遍大模型。
+    这里不碰任何识别参数：模型名、超时、重试、解析全部由识别节点自己决定。
+    """
+    try:
+        from std_srvs.srv import Trigger
+    except ImportError:
+        print '[视觉识别] 缺少 std_srvs，跳过服务方式，回退 --once'
+        return None, True
+    try:
+        rospy.wait_for_service(VLM_SERVICE, timeout=VLM_SERVICE_WAIT)
+    except rospy.ROSException:
+        print '[视觉识别] 服务 %s 未上线（等待 %.1f s），回退 --once' % (
+            VLM_SERVICE, VLM_SERVICE_WAIT)
+        return None, True
+    try:
+        resp = rospy.ServiceProxy(VLM_SERVICE, Trigger)()
+    except (rospy.ServiceException, rospy.ROSException) as exc:
+        print '[视觉识别] 服务 %s 调用异常：%s，回退 --once' % (VLM_SERVICE, exc)
+        return None, True
+
+    if not resp.success:
+        msg = resp.message or ''
+        if msg.startswith(VLM_TAG_MODEL):
+            print '[视觉识别] 常驻节点已调用模型但失败：%s' % msg[len(VLM_TAG_MODEL):]
+            print '[视觉识别] 不再重跑 --once，按默认靶号兜底继续流程'
+            return None, False
+        label = msg[len(VLM_TAG_NOCALL):] if msg.startswith(VLM_TAG_NOCALL) else msg
+        print '[视觉识别] 常驻节点未给出结果：%s；回退 --once' % label
+        return None, True
+
+    try:
+        data = json.loads(resp.message)
+    except ValueError:
+        # 有回包说明模型已经跑过，只是格式意外：不能因此再跑一遍
+        print '[视觉识别] 服务 %s 返回内容不是 JSON，不再重跑 --once' % VLM_SERVICE
+        return None, False
+    print '[视觉识别] 常驻节点识别完成（服务 %s），耗时 %s s' % (
+        VLM_SERVICE, data.get('elapsed_time'))
+    return data, False
+
+
 def run_vision_only():
-    """启动即识别一次：用 python3 子进程调用视觉大模型脚本，并把它的输出原样转印到当前终端。
+    """启动即识别一次。
+
+    优先走常驻识别节点的 /scene_detection 服务；只有「服务没上线、通信异常、
+    节点明确表示未调用模型」才回退原来的 --once 子进程。
+    节点已经调过模型但失败时直接返回非 0，由调用方按原有默认靶号兜底继续整局，
+    绝不让一次识别白白烧两遍大模型。
+    """
+    data, fallback = _vision_via_service()
+    if data is not None:
+        return 0
+    if not fallback:
+        return 3
+    return run_vision_once_subprocess()
+
+
+def run_vision_once_subprocess():
+    """原来的 run_vision_only 实现，逐行保留：删除旧结果 -> --once 子进程 -> 转印输出。
     主程序是 Python2，大模型 SDK 跑在 Python3，所以隔一层子进程，避免版本冲突。
     子进程结束即代表识别流程完成、大模型调用停止。
     """
@@ -2185,6 +2266,20 @@ class navigation_demo():
             return '，map->base_link 位姿不可用，未复核到位误差'
         return '，实测误差 距离 %.3f m / 航向 %.3f rad（位姿 %.2f s 前）' % (err[0], err[1], err[2])
 
+    def _stopped(self, now):
+        """车是否真的停住：/odom 三轴速度同时低于阈值，且数据新鲜。
+
+        只读已有的 odom_twist，不引入新状态；/odom 过期时一律按「没停」处理，
+        不允许拿几秒前的零速当现在停稳。
+        """
+        with self._snap_lock:
+            twist = self.odom_twist
+            twist_t = self.odom_twist_t
+        if twist_t is None or now - twist_t > self.nav_odom_max_age:
+            return False
+        return (abs(twist[0]) < SOFT_STOP_VX and abs(twist[1]) < SOFT_STOP_VX
+                and abs(twist[2]) < SOFT_STOP_WZ)
+
     def _wait_settled(self, deadline):
         """等车真正停稳：连续 nav_settle_hold 秒「里程计新鲜 + 速度低于阈值」，且不超航点截止时间。
 
@@ -2321,7 +2416,7 @@ class navigation_demo():
             if attempt > 1:
                 rospy.logwarn('[转场] %s 第 %d 次重发目标 %s（剩余预算 %.1f s）' % (
                     tag, attempt - 1, p, remain))
-            if not self.goto(p, timeout=remain):
+            if not self.goto(p, timeout=remain, strict=strict):
                 return self._nav_fail_stop(tag, p)
             if not strict:
                 return True
@@ -2422,13 +2517,18 @@ class navigation_demo():
         """通道航点：独立超时 + 到点精度复核，仅通道段使用"""
         return self._goto_checked([x, y, yaw], tag, timeout=self.corridor_timeout, strict=True)
 
-    def goto(self, p, timeout=None):
+    def goto(self, p, timeout=None, strict=False):
         """发送单个导航目标并等待结果，返回是否 SUCCEEDED。
 
         等待期间每 0.5 s 打一条 [NAV] 诊断（当前位置/误差/指令速度/实际速度/定位年龄/
         剩余时间），超时或失败都会取消目标并打印 state 与 goal_status_text。
+
+        strict=True 用于通道航点：近距离软到达的容差收紧到 corridor_arrive_xy/yaw，
+        绝不用 0.18 m 放行通道点（通道净空只有 0.15 m）。
         """
         timeout = self.nav_timeout if timeout is None else float(timeout)
+        soft_xy = self.corridor_arrive_xy if strict else SOFT_ARRIVE_XY
+        soft_yaw = self.corridor_arrive_yaw if strict else SOFT_ARRIVE_YAW
         t0 = rospy.get_time()
         deadline = t0 + timeout
         rospy.loginfo('[导航系统] 正在前往 %s 点（超时上限 %.1f s）' % (p, timeout))
@@ -2451,6 +2551,9 @@ class navigation_demo():
         best_dist = None
         best_t = rospy.get_time()
         stalled = False
+        # 近距离软到达计时：连续满足「误差进软容差 + 车已停稳」满 SOFT_ARRIVE_SETTLE 秒才算
+        soft_since = None
+        soft_arrived = False
         while not rospy.is_shutdown():
             remain = deadline - rospy.get_time()
             if remain <= 0.0:
@@ -2464,6 +2567,22 @@ class navigation_demo():
                 dist = self._nav_diag(p, deadline)
                 last_diag = now
                 if dist is not None:
+                    # 近距离软到达优先于卡死判定：误差已进软容差且车真的停稳
+                    # SOFT_ARRIVE_SETTLE 秒，就主动认到达，不再往下判卡死。
+                    soft_now = False
+                    if dist <= soft_xy:
+                        err = self._arrive_error(p)
+                        soft_now = (err is not None and err[1] <= soft_yaw
+                                    and self._stopped(now))
+                    if soft_now:
+                        if soft_since is None:
+                            soft_since = now
+                        elif now - soft_since >= SOFT_ARRIVE_SETTLE:
+                            soft_arrived = True
+                            break
+                    else:
+                        soft_since = None
+
                     if best_dist is None or dist < best_dist - NAV_STALL_PROGRESS_M:
                         best_dist = dist
                         best_t = now
@@ -2482,6 +2601,21 @@ class navigation_demo():
         cost = rospy.get_time() - t0
         state = self.move_base.get_state()
         reason = self.move_base.get_goal_status_text()
+        if soft_arrived:
+            # 主动 cancel：不 cancel 的话残留目标会继续驱动底盘，
+            # 下一段航点发出去时两个目标会打架。
+            err = self._arrive_error(p)
+            self.move_base.cancel_goal()
+            self.move_base.wait_for_result(rospy.Duration(1.0))
+            if err is None:
+                err_txt = '定位不可用，未复核'
+            else:
+                err_txt = '距离 %.3f m / 航向 %.3f rad' % (err[0], err[1])
+            rospy.logwarn('[导航系统] 近距离软到达：目标 %s 已停稳 %.1f s，实测 %s'
+                          '（软容差 %.2f m / %.2f rad%s），主动取消目标并按成功处理' % (
+                              p, SOFT_ARRIVE_SETTLE, err_txt, soft_xy, soft_yaw,
+                              '，通道严格阈值' if strict else ''))
+            return True
         if not result:
             if stalled:
                 rospy.logerr('[导航系统] 判定卡死：目标 %s 位置误差已 %.1f s 没有收小（停在 %.3f m，'

@@ -91,6 +91,15 @@ DEFAULT_MODEL = 'doubao-seed-2-1-pro-260915'
 # 原来的 8 s 恰好卡在实测下限附近，会稳定超时。
 MODEL_TIMEOUT_SEC = 15.0
 MODEL_RETRY = 2
+# 服务模式取帧的新鲜度上限：超过这个时间说明相机没在发布或回调卡住，
+# 再调模型只会把旧画面当成"当前场景"，宁可直接失败让下游自行处理。
+SRV_FRAME_MAX_AGE = 1.0
+# TriggerResponse.message 的机器可读前缀，供 navi.py 判断能不能回退 --once：
+#   NOCALL|    本次没有真正调用大模型（还没收到图 / 帧过期 / 写图失败），
+#              下游回退不会重复烧模型；
+#   MODELCALL| 已经调过模型但失败，下游禁止再跑一次。
+SRV_TAG_NOCALL = 'NOCALL|'
+SRV_TAG_MODEL = 'MODELCALL|'
 
 
 def load_api_key_module():
@@ -502,7 +511,9 @@ class CardRecognizer(object):
             os.makedirs(SAVE_DIR)
 
         self._lock = threading.Lock()
+        self._srv_lock = threading.Lock()   # 服务串行化：并发调用排队各自执行一次，不复用结果
         self._frame = None
+        self._frame_t = None                # 最近一帧的到达时刻，供服务校验新鲜度
         self._frame_count = 0
         self._auto_done = False
         self._busy = False
@@ -554,6 +565,7 @@ class CardRecognizer(object):
             return
         with self._lock:
             self._frame = img
+            self._frame_t = time.time()
             self._frame_count += 1
             count = self._frame_count
         # 兼容原来的 rosparam 触发（每 10 帧查一次，避免 30Hz 频繁访问参数服务器）
@@ -567,11 +579,48 @@ class CardRecognizer(object):
             self._trigger.set()
 
     def _on_service(self, _req):
-        code = self._last.get('code')
-        if code is not None:
-            return TriggerResponse(success=True, message=str(code))
-        self._trigger.set()
-        return TriggerResponse(success=False, message='识别中')
+        """同步阻塞执行一次识别，结果 JSON 放在 message 返回。
+
+        与原实现的三点区别：
+          1) 不再返回 self._last 缓存，也不再「触发后台线程 + 立刻回识别中」，
+             调用方拿到的一定是本次新识别的结果；
+          2) 用 _srv_lock 串行化，并发调用排队后各自重新识别，不复用别人的结果；
+          3) 进入时先删掉旧的 identify_result.json，避免本次失败时下游
+             读到上一局残留的结果。
+        message 前缀见 SRV_TAG_*，决定下游能否回退 --once。
+        """
+        with self._srv_lock:
+            with self._lock:
+                frame = None if self._frame is None else self._frame.copy()
+                frame_t = self._frame_t
+            if frame is None:
+                return TriggerResponse(success=False,
+                                       message=SRV_TAG_NOCALL + '还没有收到图像')
+            age = -1.0 if frame_t is None else time.time() - frame_t
+            if age < 0 or age > SRV_FRAME_MAX_AGE:
+                return TriggerResponse(
+                    success=False,
+                    message=SRV_TAG_NOCALL + '图像帧已过期（%.2f s），检查相机是否在发布' % age)
+            try:
+                if os.path.isfile(RESULT_JSON):
+                    os.remove(RESULT_JSON)
+                    rospy.loginfo('服务识别：已清理旧结果 %s' % RESULT_JSON)
+            except OSError as exc:
+                rospy.logwarn('服务识别：清理旧结果失败：%s' % exc)
+
+            try:
+                data, called = self._recognize_frame(frame)
+            except Exception as exc:
+                # 意外异常一律按「已调过模型」上报：宁可这次不给结果，
+                # 也不能让下游再跑一遍 --once、把模型调用翻倍。
+                rospy.logerr('服务识别异常：%s' % exc)
+                return TriggerResponse(success=False,
+                                       message=SRV_TAG_MODEL + '识别异常：%s' % exc)
+            if not data:
+                tag = SRV_TAG_MODEL if called else SRV_TAG_NOCALL
+                return TriggerResponse(success=False, message=tag + '识别失败，详见节点日志')
+            return TriggerResponse(success=True,
+                                   message=json.dumps(data, ensure_ascii=False))
 
     # ---------- 识别 ----------
 
@@ -587,20 +636,39 @@ class CardRecognizer(object):
             return None if self._frame is None else self._frame.copy()
 
     def _recognize(self):
+        """自动触发 / rosparam 触发路径的入口，行为与原来完全一致：取最新帧后识别。
+
+        真正的识别流程已搬到 _recognize_frame，供 /scene_detection 同步复用
+        同一套写图 / 调模型 / 解析 / 落盘 / 发布流程，两条路径不重复实现。
+        """
         if self._busy:
             return
         frame = self._grab()
         if frame is None:
             rospy.logwarn_throttle(5.0, '还没有收到图像，检查相机是否启动')
             return
+        self._recognize_frame(frame)
 
+    def _recognize_frame(self, frame):
+        """对给定帧执行一次完整识别：写图 -> 调模型 -> 解析 -> 落盘 -> 话题发布 -> 播报。
+
+        返回 (记录 dict 或 None, 是否真正调用过模型)。
+        第二个元素供 /scene_detection 决定能否让下游回退 --once：
+        写图失败 / 正在被占用时没有调模型，模型失败时已经调过。
+
+        函数体由原 _recognize 原样搬来，只把提前返回的 return 换成带返回值的元组，
+        并在落盘处保留下 save_result 的返回值。
+        """
+        if self._busy:
+            # 已有识别在跑：明确告知"模型正在被占用"，下游不要因此再跑一遍 --once
+            return None, True
         self._busy = True
         t0 = time.time()
         try:
             if not cv2.imwrite(SAVE_PATH, frame):
                 rospy.logerr('图片写入失败，检查目录权限：%s' % SAVE_PATH)
                 save_result({}, 0.0, error='图片读取失败：临时图片写入失败 %s' % SAVE_PATH)
-                return
+                return None, False
             rospy.loginfo('已抓图：%s' % SAVE_PATH)
 
             raw, err = self._call_model(SAVE_PATH)
@@ -610,7 +678,7 @@ class CardRecognizer(object):
                 rospy.logerr('  %s' % explain_error(err))
                 # 失败也落盘：下游读到的是一条带原因的 failed 记录，而不是空文件或旧结果
                 save_result({}, cost, error='网络异常：%s' % err)
-                return
+                return None, True
 
             result = parse_result(raw)
             with self._lock:
@@ -618,7 +686,7 @@ class CardRecognizer(object):
             self._print_result(result, raw, cost)
 
             # 数据存储：schema 2.0 场景记录（含兼容旧读取方的字段）
-            save_result(result, cost)
+            data = save_result(result, cost)
 
             # 场景编号发布到 /vision_result（6/7/8，认不出为空）
             code = result.get('code')
@@ -629,11 +697,12 @@ class CardRecognizer(object):
 
             # 播报：拿到场景编号才播，内容 = 答案 + 场景 + 编号
             if not self.voice_enable:
-                return
+                return data, True
             if not is_valid_result(result):
                 rospy.loginfo('未识别到有效场景编号，跳过语音播报')
-                return
+                return data, True
             self._speak_async(build_speech(result))
+            return data, True
         finally:
             self._busy = False
 
