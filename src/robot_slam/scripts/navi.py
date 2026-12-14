@@ -325,21 +325,28 @@ def _git_revision():
         except Exception:
             return 'unknown'
 
-def startup_map_pose(init_pose, moved_m, yaw_delta_deg, back_m=0.0):
+def startup_map_pose(init_pose, moved_m, yaw_delta_deg, back_m=0.0, back_yaw_deg=None):
     """把「启动前进 + 启动旋转 + 启动后退」补偿到初始位姿（地图系）。
 
     init_pose 是任务开始时（前进、旋转之前）的机器人位姿 (x, y, yaw_deg)，
     即 launch 里 initial_pose_* 的含义。前进沿当时的车头方向，按 init_pose[2]
     投影到地图 x/y；旋转只改航向。
 
-    后退发生在旋转之后，方向是「初始朝向 + 旋转角 + 180°」，所以它既不抵消
-    前进位移，也不改变航向——漏掉这一项，AMCL 初值会线性偏出后退距离。
+    后退发生在旋转之后，方向是「初始朝向 + 后退时的车头偏角 + 180°」，所以它既不
+    抵消前进位移，也不改变航向——漏掉这一项，AMCL 初值会线性偏出后退距离。
+
+    back_yaw_deg 是「后退发生时车头相对初始朝向的偏角」，默认取 yaw_delta_deg
+    （只有一次旋转时的原有行为）。当退完又用闭环转回发车朝向时，最终航向是两次
+    旋转的净和（约 0°），而后退方向的偏角仍只有第一次旋转角，这两个角必须分开传，
+    否则 back_m 会被投影到 -x 而不是真实的 -y 方向。
     """
     x = float(init_pose[0])
     y = float(init_pose[1])
     yaw = float(init_pose[2])
     rad = math.radians(yaw)
-    back_rad = math.radians(yaw + float(yaw_delta_deg) + 180.0)
+    if back_yaw_deg is None:
+        back_yaw_deg = yaw_delta_deg
+    back_rad = math.radians(yaw + float(back_yaw_deg) + 180.0)
     return [x + float(moved_m) * math.cos(rad) + float(back_m) * math.cos(back_rad),
             y + float(moved_m) * math.sin(rad) + float(back_m) * math.sin(back_rad),
             yaw + float(yaw_delta_deg)]
@@ -2789,6 +2796,8 @@ if __name__ == '__main__':
             if moved < startup_move_dist - END_MOVE_TOL_M:
                 rospy.logwarn('[启动前进] 未走满目标距离（实际 %.3f / 目标 %.3f m），继续旋转与识图' % (
                  moved, startup_move_dist))
+    # 第一次启动旋转的实测转角（未旋转时为 0）；识别等待期间 /odom 可能复位，故提前锁存
+    first_rot_deg = 0.0
     if do_startup_rotate:
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATING, expected=STARTUP_PHASE_BOOT):
             sys.exit(1)
@@ -2796,9 +2805,13 @@ if __name__ == '__main__':
         if not rotate_ok:
             rospy.logerr('启动旋转异常或未达到目标角度，取消图像识别流程')
             sys.exit(1)
+        # 锁存本次实测转角：识别等待几十秒期间 /odom 一旦复位，odom_yaw_delta_deg()
+        # 就只剩复位后的残差（日志里曾把实转 +89.94° 算成 -0.6°），必须当场记住。
+        first_rot_deg = (navi.rotate_angle_done if navi.rotate_angle_done is not None
+                         else STARTUP_ROTATE_ANGLE)
         if not navi.set_startup_phase(STARTUP_PHASE_ROTATED, expected=STARTUP_PHASE_ROTATING):
             sys.exit(1)
-        rospy.loginfo('启动旋转完成且姿态稳定')
+        rospy.loginfo('启动旋转完成且姿态稳定（实测 %.2f 度）' % first_rot_deg)
     # 旋转后、识别前：再后退一段（默认 20 cm），把题卡整体拉进画面。
     # 斜线合并模式下这段已并进前面的斜向平移，back_moved 也已按后退分量记好，直接跳过。
     did_back = False
@@ -2851,17 +2864,39 @@ if __name__ == '__main__':
             rospy.logwarn('未确认靶位播报完成，继续执行打靶流程')
         else:
             rospy.loginfo('靶位播报完成，准备前往打靶点位')
+    # 播报完成、发布 /initialpose 之前：闭环把车头转回发车初始朝向（0°，正对 1 号靶）。
+    # 原先靠播报后的开环定时 rotate(-90)，误差靠时间凑，且 /odom 复位后补偿角失真；
+    # 这里改用与启动旋转同一套闭环（rotate_exact），回转失败只告警不终止整局。
+    return_rot_deg = 0.0
+    do_return_rotate = (do_startup_rotate and not NAV_ONLY
+                        and str(rospy.get_param('~startup_return_rotate', True)).lower() in (
+                            'true', '1', 'yes', 'on'))
+    if do_return_rotate:
+        rospy.loginfo('[回转朝向] 目标：转回发车朝向 %.1f 度（正对 1 号靶）' % (-STARTUP_ROTATE_ANGLE))
+        return_ok = navi.rotate_exact(-STARTUP_ROTATE_ANGLE, max_speed=float(rospy.get_param('~startup_rotate_speed', STARTUP_ROTATE_MAX_SPEED)), min_speed=STARTUP_ROTATE_MIN_SPEED, tol_deg=float(rospy.get_param('~startup_rotate_tolerance', STARTUP_ROTATE_TOL_DEG)), timeout=float(rospy.get_param('~startup_rotate_timeout', STARTUP_ROTATE_TIMEOUT)), settle_time=float(rospy.get_param('~startup_settle_time', STARTUP_SETTLE_TIME)), retries=STARTUP_ROTATE_RETRIES)
+        if return_ok and navi.rotate_angle_done is not None:
+            return_rot_deg = navi.rotate_angle_done
+            rospy.loginfo('[回转朝向] 完成：目标 %.1f 度，实际 %.2f 度，车头已回到发车朝向' % (
+             -STARTUP_ROTATE_ANGLE, return_rot_deg))
+        else:
+            # 回转失败不报废整局：按实际已转角度补偿初始位姿，带着偏差继续打靶
+            return_rot_deg = navi.odom_yaw_delta_deg()
+            rospy.logwarn('[回转朝向] 未达目标，按实际已转 %.2f 度补偿初始位姿后继续（不终止流程）' % (
+             return_rot_deg))
     if str(rospy.get_param('~use_initial_pose', True)).lower() in ('true', '1', 'yes', 'on'):
         init_pose = [float(rospy.get_param('~initial_pose_x', 0.0)),
          float(rospy.get_param('~initial_pose_y', 0.0)),
          float(rospy.get_param('~initial_pose_yaw', 0.0))]
-        yaw_delta = navi.odom_yaw_delta_deg()
+        # 航向 = 两次旋转的净转角（约 0°）；后退方向仍以第一次旋转角为准
+        yaw_delta = first_rot_deg + return_rot_deg
         # 前进位移、旋转增量、后退位移都要补偿：漏任何一项 AMCL 初值都会偏出对应距离
-        start_pose = startup_map_pose(init_pose, moved, yaw_delta, back_m=back_moved)
+        start_pose = startup_map_pose(init_pose, moved, yaw_delta, back_m=back_moved,
+                                      back_yaw_deg=first_rot_deg)
         navi.set_pose(start_pose)
         rospy.loginfo('已发布初始位姿：x=%.2f y=%.2f yaw=%.1f（启动前进补偿 %.3f m，'
-                      '启动后退补偿 %.3f m，启动旋转补偿 %.1f 度）' % (
-         start_pose[0], start_pose[1], start_pose[2], moved, back_moved, yaw_delta))
+                      '启动后退补偿 %.3f m 沿 %.1f 度方向，启动旋转 %.1f 度 + 回转 %.1f 度）' % (
+         start_pose[0], start_pose[1], start_pose[2], moved, back_moved, first_rot_deg,
+         first_rot_deg, return_rot_deg))
     deadline = rospy.get_time() + 15.0
     while not navi.amcl_ready and rospy.get_time() < deadline and not rospy.is_shutdown():
         rospy.sleep(0.2)
