@@ -115,6 +115,15 @@ VLM_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'
 VLM_RESULT_FILE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'abot_vlm', 'temp', 'identify_result.json'))
 NAV_ONLY = False
 AUTO_FLOW = True
+# 识别失败兜底编号：没识别到目标时用这两个固定编号继续整局。
+# 为什么不再 sys.exit(1)：原来只要识别失败一次，整局立刻结束，
+# 到达分/打靶分/终点分全部归零；兜底后至少还能继续走点位、打靶，
+# 编号对不上时只丢该靶的分，不牵连后面的分。
+# 注意：数值必须与现场靶面 ID 一致，改这里等于改「盲打」的目标，
+# 发现识别总是失败要先查识别链路，不要把兜底当常规路径。
+# 现场可用 ~vision_default_rotate_id / ~vision_default_move_id 覆盖。
+VISION_DEFAULT_ROTATE_ID = 2
+VISION_DEFAULT_MOVE_ID = 8
 STARTUP_ROTATE_BEFORE_VISION = True
 STARTUP_ROTATE_ANGLE = 90.0
 # 原地旋转最大角速度（rad/s）：原 0.5，实测 90° 要 9~10 s（底盘实际只跑到指令的
@@ -1943,30 +1952,48 @@ class navigation_demo():
         rospy.loginfo('收到移动靶编号（水果编号）: %d', target_id2)
         return
 
+    @staticmethod
+    def _vision_id_or_default(value, default, name):
+        """识别编号取值：合法返回 (int, True)，缺失或非法返回 (默认值, False)。
+
+        VLM 偶尔返回 null、空串或带单位的字符串，直接 int() 会抛异常把整局带崩，
+        所以把「转 int」这一步统一收口在这里，两种结果都不抛异常。
+        """
+        if value is None:
+            return int(default), False
+        try:
+            return int(value), True
+        except (TypeError, ValueError):
+            rospy.logwarn('[识别兜底] %s 非法（%r），改用默认 %d' % (name, value, int(default)))
+            return int(default), False
+
     def apply_vision_targets(self, data):
         """把识别结果写入两个全局靶位编号并发布到话题：
         旋转靶编号 = 算术运算结果(answer)，移动靶编号 = 水果编号(code)。
+
+        识别失败不再中断整局：结果缺失、缺字段或数值非法时，对应编号退回
+        ~vision_default_rotate_id / ~vision_default_move_id（默认旋转靶 2、移动靶 8），
+        并打 WARN 区分「真实识别」与「默认兜底」。本方法恒返回 True。
         """
         global target_id1
         global target_id2
-        if not data:
-            rospy.logerr('未读取到识别结果，无法确定靶位编号')
-            return False
-        else:
-            answer = data.get('answer')
-            code = data.get('code')
-            if answer is None or code is None:
-                rospy.logerr('识别结果不完整：算术结果=%s，水果编号=%s，无法确定靶位' % (
-                 answer, code))
-                return False
-            target_id1 = int(answer)
-            target_id2 = int(code)
-            self.target_id1_pub.publish(Int32(data=target_id1))
-            self.target_id2_pub.publish(Int32(data=target_id2))
-            rospy.loginfo('旋转靶编号（算术结果）：%d' % target_id1)
-            rospy.loginfo('移动靶编号（水果编号）：%d（%s）' % (target_id2, data.get('fruit') or ''))
-            return True
-            return
+        answer = data.get('answer') if data else None
+        code = data.get('code') if data else None
+        target_id1, got1 = self._vision_id_or_default(
+         answer, VISION_DEFAULT_ROTATE_ID, '旋转靶（算术结果）')
+        target_id2, got2 = self._vision_id_or_default(
+         code, VISION_DEFAULT_MOVE_ID, '移动靶（水果编号）')
+        self.target_id1_pub.publish(Int32(data=target_id1))
+        self.target_id2_pub.publish(Int32(data=target_id2))
+        rospy.loginfo('旋转靶编号（%s）：%d' % ('算术结果' if got1 else '默认兜底', target_id1))
+        rospy.loginfo('移动靶编号（%s）：%d（%s）' % (
+         '水果编号' if got2 else '默认兜底', target_id2,
+         (data.get('fruit') if data else None) or ''))
+        if not (got1 and got2):
+            rospy.logwarn('[识别兜底] 本次未拿到完整识别结果（算术结果=%s，水果编号=%s），'
+                          '已用默认编号继续：旋转靶 %d 号、移动靶 %d 号' % (
+                              answer, code, target_id1, target_id2))
+        return True
 
     def _amcl_cb(self, msg):
         p = msg.pose.pose.position
@@ -2518,6 +2545,9 @@ if __name__ == '__main__':
     # 固定靶单次瞄准转向的角度上限（度）：现场按「一脉冲能否吃掉当前偏差」微调，
     # 过冲就调小、来回试探次数多就调大（find_cb 在调用时读这个模块级变量）
     FIND_STEP_MAX_DEG = float(rospy.get_param('~find_step_max_deg', FIND_STEP_MAX_DEG))
+    # 识别失败兜底编号：现场靶面 ID 与默认值不一致时用命令行覆盖，不必改源码
+    VISION_DEFAULT_ROTATE_ID = int(rospy.get_param('~vision_default_rotate_id', VISION_DEFAULT_ROTATE_ID))
+    VISION_DEFAULT_MOVE_ID = int(rospy.get_param('~vision_default_move_id', VISION_DEFAULT_MOVE_ID))
     goalListX = rospy.get_param('~goalListX', '2.0, 2.0,2.0')
     goalListY = rospy.get_param('~goalListY', '2.0, 4.0,2.0')
     goalListYaw = rospy.get_param('~goalListYaw', '0, 90.0,2.0')
@@ -2676,8 +2706,10 @@ if __name__ == '__main__':
         if not navi.set_startup_phase(STARTUP_PHASE_DONE, expected=STARTUP_PHASE_RECOGNIZING):
             sys.exit(1)
     if AUTO_FLOW and not NAV_ONLY:
+        # 识别失败不再终止整局：apply_vision_targets 内部按默认编号兜底
+        # （旋转靶 2 / 移动靶 8），这里只留最后一道保险，正常路径恒为 True。
         if not navi.apply_vision_targets(vision_data):
-            rospy.logerr('识别结果无效，无法确定旋转靶/移动靶编号，终止流程')
+            rospy.logerr('靶位编号兜底失败，终止流程')
             sys.exit(1)
         target_speech = SPEECH_TARGET_FMT % (target_id1, target_id2)
         announced = navi.speak_and_wait(target_speech, marker=SPEECH_TARGET_MARKER, timeout=SPEECH_WAIT_SEC)
