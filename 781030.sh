@@ -1,3 +1,4 @@
+#!/bin/bash
 ### 防重复启动：上一套 bringup 没退干净时再跑本脚本，第二套会向同一个 master
 ### 注册同名节点，第一套全部收到 "new node registered with same name" 被顶掉，
 ### 里程计与融合位姿随之断流（现场表现就是 /odom_valid=False 不停刷）。这里直接拦住。
